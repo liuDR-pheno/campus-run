@@ -46,11 +46,13 @@ async function api(path,data,session=token){
  return payload;
 }
 function renderHeader(title,sub='',nav=true){
- const items=me?.role==='admin'?{admin:'规则与复核'}:{home:'首页',history:'跑步历史',plan:'智能计划'};
+ const items=me?.role==='admin'?{admin:'规则与复核'}:{home:'首页',progress:'计分进度',history:'跑步历史',plan:'智能计划'};
  return `<header><div class="top"><span class="app-brand"><i aria-hidden="true"></i>中国矿业大学</span>${me?'<button class="quiet" onclick="act(signout)">退出</button>':''}</div><h1>${title}</h1>${sub?`<p class="page-subtitle">${esc(sub)}</p>`:''}</header>${nav?'<nav>'+Object.entries(items).map(([k,v])=>`<button class="${view===k?'active':''}" ${view===k?'aria-current="page"':''} onclick="go('${k}')">${v}</button>`).join('')+'</nav>':''}`;
 }
 function set(html,cls=''){if(cls!=='run-mode')clearInterval(runClock);destroyCampusMap();host.className=cls;host.innerHTML=html}
 function login(){
+ view='login';
+ scoreRequest++;
  set(renderHeader('校园跑','本机联调环境',false)+`<section><h2>登录</h2><form onsubmit="act(()=>loginForm(event))"><label>账号<input name="id" autocomplete="username" required></label><label>密码<input name="password" type="password" autocomplete="current-password" required></label><button class="primary">登录</button></form></section><p class="muted">本机演示账号</p><div class="row"><button onclick="fillLogin('student')">学生</button><button onclick="fillLogin('admin')">管理员</button></div>`);
 }
 function fillLogin(id){const f=host.querySelector('form');f.elements.namedItem('id').value=id;f.elements.namedItem('password').value=id==='admin'?'ManageDemo2026':'RunDemo2026'}
@@ -76,9 +78,11 @@ async function start(){if(!token)return login();me=await api('/me');await render
 function go(p){finishLocationQuery('');act(()=>render(p))}
 async function render(p){
  view=p;
+ scoreRequest++;
  if(me.role==='admin')return admin();
  if(!me.course){set(renderHeader('绑定课程',me.name,false)+`<section><p>${esc(me.availableCourse)}</p><button class="primary" onclick="act(bindCourse)">绑定本学期课程</button></section>`);return}
  if(p==='home')return home();
+ if(p==='progress')return showProgress();
  if(p==='history')return showHistory();
  if(p==='plan')return plan();
 }
@@ -91,17 +95,19 @@ function pendingCard(){
  if(!item||!item.payload){
   return '<section class="warm"><p>这条本地记录无法读取。</p><button onclick="discard()">清除损坏记录</button></section>';
  }
- return `<section class="warm"><h2>${item.complete?'有一条待提交记录':'发现未结束的运动'}</h2><div class="row"><button onclick="act(recover)">${item.complete?'重试提交':item.gps?'结束中断记录':'继续回放'}</button><button class="quiet" onclick="discard()">清除</button></div></section>`;
+ return `<section class="warm"><h2>${item.complete?'已保存 · 有一条待提交记录':'发现未结束的运动'}</h2><div class="row"><button onclick="act(recover)">${item.complete?'重试提交':item.gps?'结束中断记录':'继续回放'}</button><button class="quiet" onclick="discard()">清除</button></div></section>`;
 }
 async function home(){
  let p,config;
  try {[p,config]=await Promise.all([api('/progress'),api('/rules')]);}
  catch(error){
+  if(view!=='home')return;
   if(error.status===401||!localStorage.getItem(cacheKey()))throw error;
   set(renderHeader('校园跑',me.name)+pendingCard()+'<p class="muted">服务暂时不可用。记录已保存在此设备。</p><button onclick="go(\'home\')">刷新</button>');
   return;
  }
- const week=Math.min(100,p.week/p.weekTarget*100);
+ if(view!=='home')return;
+ const week=p.weekTarget ? Math.min(100,p.week/p.weekTarget*100) : 0;
  set(renderHeader('校园跑',me.name+'　'+me.course)+`
  ${pendingCard()}
  <div class="home-grid">
@@ -114,11 +120,11 @@ async function home(){
   </section>
   <section class="progress-panel">
    <h2>达标进度</h2>
-   <div class="progress-week"><small>本周跑步</small><div class="number">${p.week}<span> / ${p.weekTarget} 次</span></div>
+   <div class="progress-week"><small>本周跑步</small><div class="number">${p.week}<span> / ${p.weekTarget ?? '—'} 次</span></div>
     <div class="bar" aria-hidden="true"><div style="width:${week}%"></div></div>
-    <small>${p.week>=p.weekTarget?'已达成周目标':'还差 '+(p.weekTarget-p.week)+' 次'}</small>
+    <small>${esc(p.message || (p.weekMet?'已达成周目标':'还差 '+(p.weekTarget-p.week)+' 次'))}</small>
    </div>
-   <div class="progress-term"><div><small>学期进度</small><div class="bold">${p.total} / ${p.target} 次</div></div><button class="quiet" onclick="go('history')">查看历史</button></div>
+   <div class="progress-term"><div><small>学期进度</small><div class="bold">${p.total} / ${p.target ?? '—'} 次</div></div><button class="quiet" onclick="go('progress')">查看进度</button></div>
   </section>
  </div>
  ${me.demo?'<button onclick="act(beginRun)">开始模拟跑步</button>':''}`,'home-page');
@@ -345,22 +351,19 @@ async function submitRun(){
  run=null;
  set(renderHeader('跑步已提交','查看记录保存状态',false)+`<section class="receipt"><h2>${r.status==='pending'?'已接收，正在自动认定':statuses[r.status]}</h2><p>${esc(r.reason||"记录已保存，可在跑步历史查看结果。")}</p></section>
  <section class="row"><div><small>距离</small><div class="bold">${km(r.distance)} km</div></div><div><small>用时</small><div class="bold">${duration(r.duration)}</div></div></section>
- <div class="stack"><button class="primary" onclick="go('history')">查看跑步历史</button><button onclick="go('home')">返回首页</button></div>`);
+ <div class="stack"><button class="primary" onclick="go('history')">查看跑步历史</button><button onclick="go('progress')">查看计分进度</button><button onclick="go('home')">返回首页</button></div>`);
 }
 async function showHistory(){
  const items=await api('/records?page='+historyPage);
+ if(view!=='history')return;
  set(renderHeader('跑步历史','认定结果由系统按规则更新')+`<section><ul class="list">${items.map(r=>`<li><div class="row"><strong>${km(r.distance)} km　${duration(r.duration)}</strong><span class="chip">${statuses[r.status]}</span></div><small>${dateTime(r.ended)} · ${esc(r.reason)}</small><button class="quiet" data-id="${esc(r.id)}" onclick="act(()=>detail(this.dataset.id))">详情</button></li>`).join('')||'<li>暂无记录</li>'}</ul></section>
  <div class="row"><button ${historyPage<=1?'disabled':''} onclick="historyPage--;go('history')">上一页</button><button onclick="go('history')">刷新</button><button ${items.length<20?'disabled':''} onclick="historyPage++;go('history')">下一页</button></div>`);
 }
-async function detail(id){
- const r=await api('/records/'+encodeURIComponent(id));
- set(renderHeader('跑步详情',dateTime(r.ended),false)+mapPanel()+`<section><h2>${statuses[r.status]}</h2><p>${esc(r.reason)}</p><small>规则版本 ${r.version} · 认定修订 ${r.revision}</small></section><button onclick="go('history')">返回历史</button>`);
- showCampusMap(r.facts.points,r.checkpoints,r.radius,false,r.facts.assignedPoints ? ['必经点','途经点 1','途经点 2'] : []);
-}
 let scheduleText='';
 async function plan(){
- const [p,saved]=await Promise.all([api('/progress'),api('/plan')]);
- set(renderHeader('智能计划','')+`<section><small>学期已计入 ${p.total} / ${p.target} 次 · 本周 ${p.week} / ${p.weekTarget} 次</small></section>
+ const [p,saved]=await Promise.all([api('/plan/progress'),api('/plan')]);
+ if(view!=='plan')return;
+ set(renderHeader('智能计划','根据你的日程和校园跑规则排期')+`<section><small>${esc(p.message || ('学期已计入 '+p.total+' / '+p.target+' 次 · 本周 '+p.week+' / '+p.weekTarget+' 次'))}</small></section>
  <section class="schedule-composer"><h2>告诉我你的日程，我来帮你规划。</h2><form onsubmit="act(()=>generate(event))"><label class="schedule-input"><textarea name="schedule" aria-label="你的日程" maxlength="3000" placeholder="周三下午有课，周五晚上有空…">${esc(scheduleText)}</textarea></label>
  <div class="schedule-actions"><label class="schedule-upload">上传课表<input type="file" aria-label="上传课表" accept="image/jpeg,image/png,image/webp" onchange="act(()=>readScheduleImage(this))"></label><button class="primary">发送</button></div>
  <details id="ocr-review" hidden><summary>查看图片识别原文</summary><pre id="ocr-text"></pre></details>
@@ -494,7 +497,7 @@ async function review(e){
  await api('/admin/review',{id:f.dataset.key,student:f.dataset.student,record:f.dataset.record,revision:Number(f.dataset.revision),action:fd.get('action'),reason:fd.get('reason')});
  notify('复核已生效');await admin();
 }
-async function audits(){const list=await api('/admin/audit');document.querySelector('#audit').innerHTML=list.map(r=>'<li>'+esc(r.actor)+' · '+esc(r.action)+' · '+dateTime(r.created)+'<pre>'+esc(r.detail)+'</pre></li>').join('')||'<li>暂无操作</li>'}
+async function audits(){const list=await api('/admin/audit');document.querySelector('#audit').innerHTML=list.map(r=>'<li>'+esc(r.actor)+' · '+esc(r.action)+' · '+dateTime(r.created)+'<pre>'+esc(r.detail)+'</pre>'+(r.changes ? '<details><summary>认定变更</summary><pre>'+esc(JSON.stringify(JSON.parse(r.changes),null,2))+'</pre></details>' : '')+'</li>').join('')||'<li>暂无操作</li>'}
 let browserWatch;
 function startPosition() {
  if(window.CampusAndroid){window.CampusAndroid.startRun();return;}

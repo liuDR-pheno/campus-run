@@ -11,7 +11,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -39,6 +39,11 @@ CREATE TABLE IF NOT EXISTS drafts(id TEXT PRIMARY KEY, uid TEXT, version INTEGER
 CREATE TABLE IF NOT EXISTS plans(uid TEXT PRIMARY KEY, version INTEGER, items TEXT);
 CREATE TABLE IF NOT EXISTS run_routes(uid TEXT, id TEXT, zone TEXT, version INTEGER, points TEXT, PRIMARY KEY(uid,id));
 CREATE TABLE IF NOT EXISTS sanctions(uid TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS score_profiles(
+  uid TEXT PRIMARY KEY, exemption TEXT NOT NULL CHECK(exemption IN ('medical','international','approved')));
+CREATE TABLE IF NOT EXISTS review_changes(
+  review_id TEXT PRIMARY KEY, changes TEXT NOT NULL);
+
 """
 def connect():
     db=sqlite3.connect(DB,timeout=10)
@@ -53,7 +58,17 @@ def init():
     with connect() as db:
         db.execute("PRAGMA journal_mode=WAL")
         db.executescript(SCHEMA)
+        db.execute("BEGIN IMMEDIATE")
+        # Upgrade existing installations without rewriting their submitted facts.
+        columns={r["name"] for r in db.execute("PRAGMA table_info(records)")}
+        for name in ("reason_codes","review_reason","updated"):
+            if name not in columns:
+                db.execute(f"ALTER TABLE records ADD COLUMN {name} TEXT")
         db.execute("INSERT OR IGNORE INTO rules VALUES(1,?)",(dumps(RULE),))
+        db.execute("""UPDATE records SET review_reason=(
+            SELECT json_extract(detail,'$.reason') FROM audit WHERE action='review'
+            AND json_extract(detail,'$.student')=records.uid AND json_extract(detail,'$.record')=records.id
+            ORDER BY created DESC LIMIT 1) WHERE decision IS NOT NULL AND review_reason IS NULL""")
         for uid,name,role,grade,sex,pw in (
             ("student","林同学","student","2025","male","RunDemo2026"),
             ("student2","陈同学","student","2026","female","RunDemo2026"),
@@ -63,6 +78,13 @@ def init():
                 continue
             salt=secrets.token_hex(16)
             db.execute("INSERT INTO users VALUES(?,?,?,?,?,?,?,NULL)",(uid,name,role,grade,sex,salt,password(salt,pw)))
+        # Re-evaluate only legacy waiting records affected by the optional cadence rule.
+        legacy = "SELECT DISTINCT uid,day FROM records"
+        if "reason_codes" in columns:
+            legacy += " WHERE status='waiting' AND reason_codes='[\"PENDING_INPUT\"]'"
+        for row in db.execute(legacy).fetchall():
+            reconcile(db,row["uid"],row["day"])
+
 def rule(db, version=None):
     row=db.execute("SELECT * FROM rules WHERE version=?",(version,)).fetchone() if version is not None else db.execute("SELECT * FROM rules ORDER BY version DESC LIMIT 1").fetchone()
     if not row:
@@ -103,61 +125,99 @@ def run_limits(cfg,zone,sex):
 def enforce_run_time():
     return os.getenv("CAMPUS_SKIP_RUN_TIME","0")!="1"
 
-def assess(row,user,cfg):
-    f=json.loads(row["facts"])
-    pts=f["points"]
-    start,end=timestamp(pts[0][2]),timestamp(pts[-1][2])
-    zone=f["zone"]
-    duration=row["duration"]
-    distance=row["distance"]
-    if f["mode"]!="score" or f["paused"]:
-        return "rejected","跑步模式或暂停状态不符合计分要求"
-    if not f["completed"]:
-        minimum=run_limits(cfg,zone,user["sex"])["distance"]
-        if distance<minimum:
-            return "rejected",f"提前结束，距离不足，本跑区最低 {minimum/1000:g} 公里"
-        return "rejected","本次运动未完成"
-    if user["grade"] not in cfg["targets"]:
-        return "rejected","当前学生不在本规则适用范围"
-    if enforce_run_time() and (not cfg["start"]<=str(start.date())<=cfg["end"] or start.date()!=end.date() or not window(start) or window(start)!=window(end)):
-        return "rejected","跑步未完整处于有效日期和时段"
-    if f.get("gpsCapture") and any(
-        (timestamp(b[2])-timestamp(a[2])).total_seconds()>30 for a,b in zip(pts,pts[1:])
+EXEMPTIONS = {"medical":"保健课，无需达标", "international":"留学生，无需达标",
+              "approved":"已批准免跑", "outside":"当前年级无需达标"}
+
+def exemption(db, user):
+    profile = db.execute("SELECT exemption FROM score_profiles WHERE uid=?", (user["id"],)).fetchone()
+    if profile:
+        return profile[0]
+    return None if user["grade"] in RULE["targets"] else "outside"
+
+def assess(row, user, cfg):
+    facts = json.loads(row["facts"])
+    points = facts["points"]
+    start, end = timestamp(points[0][2]), timestamp(points[-1][2])
+    zone = facts["zone"]
+    distance, duration = row["distance"], row["duration"]
+    limits = run_limits(cfg, zone, user["sex"])
+    errors = {}
+    if facts["mode"] != "score":
+        errors["MODE"] = "仅计分跑可计入"
+    if facts["paused"]:
+        errors["PAUSED"] = "运动中使用了暂停"
+    if not facts["completed"]:
+        errors["INCOMPLETE"] = "本次运动未完成"
+    if facts.get("abnormal"):
+        errors["ABNORMAL"] = "运动记录异常"
+    if facts.get("onCampus") is False:
+        errors["OFF_CAMPUS"] = "未在校园内完成"
+    if enforce_run_time() and not cfg["start"] <= str(start.date()) <= str(end.date()) <= cfg["end"]:
+        errors["OUTSIDE_TERM"] = "不在本学期实施日期内"
+    if enforce_run_time() and (start.date() != end.date() or not window(start) or window(start) != window(end)):
+        errors["TIME_WINDOW"] = "跑步未完整处于同一有效时段"
+    if facts.get("gpsCapture") and any(
+        (timestamp(b[2])-timestamp(a[2])).total_seconds() > 30 for a,b in zip(points,points[1:])
     ):
-        return "rejected","定位中断超过 30 秒，记录不连续"
-    limits=run_limits(cfg,zone,user["sex"])
-    if distance<limits["distance"]:
-        return "rejected",f"距离不足，本跑区最低 {limits['distance']/1000:g} 公里"
-    if not limits["minSeconds"]<=duration<=limits["maxSeconds"]:
-        return "rejected","用时不符合跑区要求"
-    hits=[any(meters(cp,p)<=cfg["radius"] for p in pts) for cp in f.get("assignedPoints",cfg[f"{zone}_points"])]
-    if not all(hits):
-        return "rejected",f"考勤点到访 {sum(hits)}/{len(hits)}"
-    pace=duration/(distance/1000)/60
-    pmin,pmax=(3,10) if zone=="a" else (5,16)
-    if not pmin<=pace<=pmax:
-        return "rejected","配速超出当前规则范围"
-    if f.get("cadence") is not None and not 40<=f["cadence"]<=300:
-        return "rejected","步频超出 40–300 步/分钟"
-    return "eligible",("符合跑步规则，设备未提供步频" if f.get("cadence") is None else "符合跑步规则")
-def reconcile(db,uid,day):
-    rows=db.execute("SELECT * FROM records WHERE uid=? AND day=? ORDER BY ended,id",(uid,day)).fetchall()
-    banned=db.execute("SELECT 1 FROM sanctions WHERE uid=?",(uid,)).fetchone()
-    user=db.execute("SELECT * FROM users WHERE id=?",(uid,)).fetchone()
-    first_complete=next((r["id"] for r in rows if json.loads(r["facts"])["completed"]),None)
+        errors["GPS_GAP"] = "定位中断超过 30 秒，记录不连续"
+    if distance < limits["distance"]:
+        errors["DISTANCE"] = f"距离不足，本跑区最低 {limits['distance']/1000:g} 公里"
+    if not limits["minSeconds"] <= duration <= limits["maxSeconds"]:
+        errors["DURATION"] = f"用时须在 {limits['minSeconds']/60:g}–{limits['maxSeconds']/60:g} 分钟内"
+    checkpoints = facts.get("assignedPoints", cfg[f"{zone}_points"])
+    hits = sum(any(meters(cp,p) <= cfg["radius"] for p in points) for cp in checkpoints)
+    if hits != len(checkpoints):
+        errors["ATTENDANCE"] = f"考勤点到访 {hits}/{len(checkpoints)}"
+    lower, upper = (3,10) if zone == "a" else (5,16)
+    if not distance or not lower <= duration * 1000 / (distance * 60) <= upper:
+        errors["PACE"] = f"配速须在 {lower}–{upper} 分钟/公里内"
+    cadence = facts.get("cadence")
+    if cadence is not None and not 40 <= cadence <= 300:
+        errors["CADENCE"] = "步频超出 40–300 步/分钟"
+    if errors:
+        return "rejected", errors
+    if cadence is None:
+        return "eligible", {"COUNTED":"符合跑步规则，设备未提供步频"}
+    return "eligible", {"COUNTED":"符合跑步规则"}
+
+def reconcile(db, uid, day):
+    rows = db.execute("SELECT * FROM records WHERE uid=? AND day=? ORDER BY ended,id",(uid,day)).fetchall()
+    banned = db.execute("SELECT 1 FROM sanctions WHERE uid=?",(uid,)).fetchone()
+    user = db.execute("SELECT * FROM users WHERE id=?",(uid,)).fetchone()
+    exempt = exemption(db, user)
+    first = next((r["id"] for r in rows if json.loads(r["facts"])["completed"]), None)
     for row in rows:
-        status,reason=assess(row,user,rule(db,row["version"]))
-        if row["decision"]=="valid":
-            status,reason="eligible","人工复核通过"
-        elif row["decision"]=="invalid":
-            status,reason="rejected","人工复核未通过"
         if banned:
-            status,reason="rejected","校方核实作弊，本学期次数已清零"
-        elif status=="eligible":
-            status,reason=("counted",reason) if row["id"]==first_complete else ("rejected","仅认定当日首次完成的记录")
-        if (status,reason)!=(row["status"],row["reason"]):
-            db.execute("UPDATE records SET status=?,reason=?,revision=revision+1 WHERE uid=? AND id=?",
-                       (status,reason,uid,row["id"]))
+            status, reasons = "rejected", {"SANCTION":"校方核实作弊，本学期次数已清零"}
+        elif exempt:
+            status, reasons = "rejected", {"EXEMPT":EXEMPTIONS[exempt]}
+        elif row["decision"] == "invalid":
+            status, reasons = "rejected", {"REVIEW_INVALID":"人工复核未通过"}
+        elif row["decision"] == "valid":
+            status, reasons = "eligible", {"REVIEW_VALID":"人工复核通过"}
+        else:
+            try:
+                status, reasons = assess(row, user, rule(db, row["version"]))
+            except Problem as exc:
+                if exc.status != 404:
+                    raise
+                status, reasons = "waiting", {"PENDING_RULE":"绑定的规则版本暂不可用"}
+        if status == "eligible":
+            if enforce_run_time() and not RULE["start"] <= day <= RULE["end"]:
+                status, reasons = "rejected", {"OUTSIDE_TERM":"不在本学期实施日期内"}
+            elif row["id"] == first:
+                status = "counted"
+            elif not json.loads(row["facts"])["completed"]:
+                status, reasons = "rejected", {"INCOMPLETE":"本次运动未完成"}
+            else:
+                status, reasons = "rejected", {"DAILY_LIMIT":"仅认定当日首次完成的记录"}
+        reason = "；".join(reasons.values())
+        codes = dumps(list(reasons))
+        if (status, reason, codes) != (row["status"], row["reason"], row["reason_codes"]):
+            db.execute("""UPDATE records SET status=?,reason=?,reason_codes=?,updated=?,revision=revision+1
+                          WHERE uid=? AND id=?""",
+                       (status,reason,codes,datetime.now(TZ).isoformat(),uid,row["id"]))
+
 def background():
     while True:
         try:
@@ -171,18 +231,57 @@ def background():
         time.sleep(.35)
 def now():
     return DEMO if os.getenv("CAMPUS_DEMO","1")=="1" else datetime.now(TZ)
-def progress(db,u):
-    d=now().date()
-    monday=d-timedelta(days=d.weekday())
-    row=db.execute("""SELECT count(*) total, count(CASE WHEN day BETWEEN ? AND ? THEN 1 END) week
-                      FROM records WHERE uid=? AND status='counted'""",
-                   (str(monday),str(monday+timedelta(days=6)),u["id"])).fetchone()
-    return {**dict(row),"target":rule(db)["targets"].get(u["grade"],0),"weekTarget":3,"asOf":now().isoformat()}
+def progress(db, u, selected=None):
+    cfg = rule(db)
+    start, end = date.fromisoformat(cfg["start"]), date.fromisoformat(cfg["end"])
+    clock = now()
+    anchor = date.fromisoformat(selected) if selected else min(end, max(start, clock.date()))
+    need(start-timedelta(days=6) <= anchor <= end+timedelta(days=6), "所选周不在本学期内")
+    monday = anchor - timedelta(days=anchor.weekday())
+    left, right = max(start,monday), min(end,monday+timedelta(days=6))
+    need(left <= right, "所选周不在本学期内")
+    exempt = exemption(db, u)
+    target = None if exempt else cfg["targets"].get(u["grade"])
+    banned = db.execute("SELECT 1 FROM sanctions WHERE uid=?", (u["id"],)).fetchone()
+    rows = db.execute("""SELECT id,day,ended,distance,duration,status,reason,revision,decision,review_reason
+                         FROM records WHERE uid=? AND day BETWEEN ? AND ? ORDER BY ended DESC,id""",
+                      (u["id"],str(start),str(end))).fetchall()
+    counted_days = set()
+    weekly = []
+    for row in rows:
+        if not exempt and not banned and row["status"] == "counted":
+            counted_days.add(row["day"])
+        if str(left) <= row["day"] <= str(right):
+            weekly.append(dict(row))
+    days = []
+    for i in range(7):
+        day = monday + timedelta(days=i)
+        days.append({"date":str(day), "active":start<=day<=end, "counted":str(day) in counted_days})
+    total, week = len(counted_days), sum(d["counted"] for d in days)
+    state = "exempt" if exempt else "configured" if target else "missing"
+    message = EXEMPTIONS.get(exempt, "" if target else "学期目标暂未配置")
+    if banned:
+        message = "校方核实作弊，本学期次数已清零"
+        sanction = db.execute("SELECT review_reason FROM records WHERE uid=? AND decision='cheat'",
+                              (u["id"],)).fetchone()
+        if sanction:
+            message += " · " + sanction[0]
+    revision = [cfg["version"],u["grade"],exempt,bool(banned),[(r["id"],r["revision"]) for r in rows]]
+    return {"course":u["course"], "term":cfg["start"]+"/"+cfg["end"], "start":str(start), "end":str(end), "asOf":clock.isoformat(),
+            "weekStart":str(left), "weekEnd":str(right), "days":days, "records":weekly,
+            "week":week, "weekTarget":None if exempt else 3, "weekMet":None if exempt else week>=3,
+            "total":total, "target":target, "targetState":state, "message":message,
+            "termMet":total>=target if target else None, "percent":min(100,round(total*100/target,1)) if target else None,
+            "revision":hashlib.sha256(dumps(revision).encode()).hexdigest()[:20]}
+
 def audit(db,key,user,action,detail):
     db.execute("INSERT INTO audit VALUES(?,?,?,?,?)",(key,user,action,dumps(detail),datetime.now(TZ).isoformat()))
 def record_view(row,detail=False):
     r=dict(row)
     facts=r.pop("facts")
+    r["reasonCodes"]=json.loads(r.pop("reason_codes") or "[]")
+    if r["status"]=="pending":
+        r["reasonCodes"]=["PENDING"]
     if detail:
         r["facts"]=json.loads(facts)
     return r
@@ -202,7 +301,9 @@ def intake(db,u,b):
     need(cadence is None or type(cadence) in (int,float) and math.isfinite(cadence),"步频无效")
     version=b["version"]
     need(type(version) is int,"规则版本无效")
-    cfg=rule(db,version)
+    row=db.execute("SELECT * FROM records WHERE uid=? AND id=?",(u["id"],rid)).fetchone()
+    if row:
+        need(row["version"]==version,"同一记录的规则版本发生变化",409)
     data={k:b.get(k) for k in ("points","zone","mode","paused","completed","cadence")}
     assignment=db.execute("SELECT * FROM run_routes WHERE uid=? AND id=?",(u["id"],rid)).fetchone()
     if assignment:
@@ -210,20 +311,29 @@ def intake(db,u,b):
         data["assignedPoints"]=json.loads(assignment["points"])
     else:
         # Existing records may still be retried with their original payload.
-        existing=db.execute("SELECT 1 FROM records WHERE uid=? AND id=?",(u["id"],rid)).fetchone()
-        need(existing or (os.getenv("CAMPUS_DEMO","1")=="1" and not cfg.get("pointPools")),
+        need(row or (os.getenv("CAMPUS_DEMO","1")=="1" and not rule(db,version).get("pointPools")),
              "请先获取本次跑步点位",409)
     if b.get("gpsCapture") is True:
         data["gpsCapture"]=True
+    for field in ("abnormal","onCampus"):
+        if field in b:
+            need(type(b[field]) is bool,"运动事实无效")
+            data[field]=b[field]
     pause_breaks=b.get("pauseBreaks",[])
     need(isinstance(pause_breaks,list) and all(type(i) is int and 0<i<len(points) for i in pause_breaks),"暂停轨迹分段无效")
     if pause_breaks and data["paused"]:
         data["pauseBreaks"]=pause_breaks
     breaks=set(data.get("pauseBreaks",[]))
     facts=dumps(data)
-    row=db.execute("SELECT * FROM records WHERE uid=? AND id=?",(u["id"],rid)).fetchone()
     if row:
-        need(row["facts"]==facts and row["version"]==version,"同一记录编号的内容发生变化",409)
+        original=json.loads(row["facts"])
+        if row["status"] in ("pending","waiting") and not row["decision"] and original.get("cadence") is None:
+            original["cadence"]=cadence
+        need(dumps(original)==facts,"同一记录编号的内容发生变化",409)
+        if row["status"]=="waiting" or row["facts"]!=facts:
+            db.execute("UPDATE records SET facts=? WHERE uid=? AND id=?",(facts,u["id"],rid))
+            reconcile(db,u["id"],row["day"])
+            row=db.execute("SELECT * FROM records WHERE uid=? AND id=?",(u["id"],rid)).fetchone()
         return record_view(row)
     dist=sum(meters(a,z) for i,(a,z) in enumerate(zip(points,points[1:]))
              if i+1 not in breaks and (not data.get("gpsCapture") or (times[i+1]-times[i]).total_seconds()<=30))
@@ -362,7 +472,9 @@ def draft(db,u,b):
     sessions=schedule_slots(b["schedule"],cfg,now(),slot_reasons) if from_schedule else b["slots"]
     need(isinstance(sessions,list) and len(sessions)<=200,"可用时段无效")
     blocked=set(b.get("blocked",[]))
-    remaining=max(0,progress(db,u)["target"]-progress(db,u)["total"])
+    actual=progress(db,u)
+    need(actual["target"],actual["message"],409)
+    remaining=max(0,actual["target"]-actual["total"])
     used={r[0] for r in db.execute("SELECT day FROM records WHERE uid=? AND status='counted'",(u["id"],))}
     by_day={}
     for slot in sorted({timestamp(v) for v in sessions}):
@@ -414,6 +526,8 @@ def confirm(db,u,b):
     snapshot=json.loads(row["items"])
     need(snapshot["target"]==rule(db)["version"] and snapshot["progress"]==progress_stamp(db,u["id"]),
          "跑步进度或规则已更新，请重新生成草稿",409)
+    need(not exemption(db,u) and not db.execute("SELECT 1 FROM sanctions WHERE uid=?",(u["id"],)).fetchone(),
+         "计分状态已变化，请刷新",409)
     saved={"items":snapshot["items"],"reasons":snapshot.get("reasons",{})}
     db.execute("INSERT INTO plans VALUES(?,?,?) ON CONFLICT(uid) DO UPDATE SET version=excluded.version,items=excluded.items",
                (u["id"],version+1,dumps(saved)))
@@ -505,6 +619,11 @@ def interpret_schedule(text):
     except (OSError,ValueError,TypeError,KeyError,IndexError,AttributeError):
         return {"status":"fallback"}
 
+def review_snapshot(db, uid, day):
+    sql = """SELECT id,status,reason,version,revision,decision,review_reason
+             FROM records WHERE uid=? AND (? IS NULL OR day=?) ORDER BY id"""
+    return [dict(row) for row in db.execute(sql,(uid,day,day))]
+
 def route(db,method,path,q,b,token):
     if method=="POST" and path=="/api/login":
         uid,pw=b["id"],b["password"]
@@ -557,30 +676,62 @@ def route(db,method,path,q,b,token):
         if method=="GET" and path=="/api/admin/records":
             uid=q.get("student",[""])[0]
             offset=max(0,int(q.get("page",[1])[0])-1)*20
-            where="WHERE uid=?" if uid else ""
-            rows=db.execute(f"SELECT * FROM records {where} ORDER BY ended DESC,id LIMIT 20 OFFSET ?",([uid] if uid else [])+[offset]).fetchall()
+            rows=db.execute("""SELECT records.* FROM records JOIN users ON users.id=records.uid
+                               WHERE users.course=? AND (?='' OR uid=?)
+                               ORDER BY ended DESC,records.id LIMIT 20 OFFSET ?""",
+                            (COURSE,uid,uid,offset)).fetchall()
             return [record_view(r) for r in rows]
         if method=="GET" and path=="/api/admin/audit":
-            return [dict(r) for r in db.execute("SELECT * FROM audit ORDER BY created DESC LIMIT 100")]
+            return [dict(r) for r in db.execute("""SELECT audit.*,review_changes.changes FROM audit
+                    LEFT JOIN review_changes ON audit.id=review_changes.review_id
+                    ORDER BY created DESC LIMIT 100""")]
+        if method=="POST" and path=="/api/admin/score-profile":
+            uid, state, key = b["student"], b["exemption"], b["id"]
+            need(isinstance(key,str) and 1<=len(key)<=80 and
+                 state in ("medical","international","approved",None),"适用状态或决定编号无效")
+            old = db.execute("SELECT * FROM audit WHERE id=?", (key,)).fetchone()
+            if old:
+                need(old["action"]=="score-profile" and old["actor"]==u["id"] and
+                     old["detail"]==dumps(b),"决定标识冲突",409)
+                return {"ok":True}
+            student = db.execute("SELECT * FROM users WHERE id=? AND role='student' AND course=?",
+                                 (uid,COURSE)).fetchone()
+            need(student,"学生不在本课程范围内",403)
+            if state:
+                db.execute("INSERT OR REPLACE INTO score_profiles VALUES(?,?)",(uid,state))
+            else:
+                db.execute("DELETE FROM score_profiles WHERE uid=?",(uid,))
+            for record in db.execute("SELECT DISTINCT day FROM records WHERE uid=?",(uid,)).fetchall():
+                reconcile(db,uid,record["day"])
+            audit(db,key,u["id"],"score-profile",b)
+            return {"ok":True}
         if method=="POST" and path=="/api/admin/review":
             uid,rid,key=b["student"],b["record"],b["id"]
             action,reason=b["action"],b["reason"]
             need(isinstance(key,str) and 1<=len(key)<=80 and action in ("valid","invalid","cheat") and isinstance(reason,str) and 0<len(reason.strip())<=500,"复核决定或理由无效")
             old=db.execute("SELECT * FROM audit WHERE id=?",(key,)).fetchone()
             if old:
-                need(old["actor"]==u["id"] and old["detail"]==dumps(b),"复核标识冲突",409)
+                need(old["action"]=="review" and old["actor"]==u["id"] and old["detail"]==dumps(b),"复核标识冲突",409)
                 return {"ok":True}
             row=db.execute("SELECT * FROM records WHERE uid=? AND id=?",(uid,rid)).fetchone()
             need(row,"记录不存在",404)
-            need(b["revision"]==row["revision"],"认定已变化，请刷新",409)
+            student=db.execute("SELECT * FROM users WHERE id=? AND role='student' AND course=?",(uid,COURSE)).fetchone()
+            need(student,"学生不在本课程范围内",403)
+            need(type(b["revision"]) is int and b["revision"]==row["revision"],"认定已变化，请刷新",409)
+            need(not db.execute("SELECT 1 FROM sanctions WHERE uid=?",(uid,)).fetchone(),"本学期已清零",409)
+            day=None if action=="cheat" else row["day"]
+            before=review_snapshot(db,uid,day)
+            db.execute("""UPDATE records SET decision=?,review_reason=?,updated=?,revision=revision+1
+                          WHERE uid=? AND id=?""",(action,reason.strip(),datetime.now(TZ).isoformat(),uid,rid))
             if action=="cheat":
                 db.execute("INSERT OR IGNORE INTO sanctions VALUES(?)",(uid,))
                 for r in db.execute("SELECT DISTINCT day FROM records WHERE uid=?",(uid,)).fetchall():
                     reconcile(db,uid,r["day"])
             else:
-                db.execute("UPDATE records SET decision=?,revision=revision+1 WHERE uid=? AND id=?",(action,uid,rid))
                 reconcile(db,uid,row["day"])
             audit(db,key,u["id"],"review",b)
+            changes={"before":before,"after":review_snapshot(db,uid,day)}
+            db.execute("INSERT INTO review_changes VALUES(?,?)",(key,dumps(changes)))
             return {"ok":True}
         raise Problem(404,"接口不存在")
     need(u["role"]=="student","仅学生可访问",403)
@@ -588,20 +739,29 @@ def route(db,method,path,q,b,token):
         need(b["course"]==COURSE,"课程不可用")
         db.execute("UPDATE users SET course=? WHERE id=?",(COURSE,u["id"]))
         return {"course":COURSE}
-    need(u["course"],"请先绑定本学期课程",409)
+    need(u["course"]==COURSE,"请先绑定本学期课程",409)
     if method=="GET":
         if path=="/api/rules":
             return rule(db)
-        if path=="/api/progress":
-            return progress(db,u)
+        if path in ("/api/progress","/api/plan/progress"):
+            need(q.get("student",[u["id"]])[0]==u["id"] and q.get("course",[COURSE])[0]==u["course"],
+                 "无权查询该学生或课程",403)
+            result=progress(db,u,q.get("week",[None])[0])
+            need(q.get("term",[result["term"]])[0]==result["term"],"学期不可用",404)
+            if path=="/api/plan/progress":
+                result.pop("records")
+            return result
         if path=="/api/records":
             offset=max(0,int(q.get("page",[1])[0])-1)*20
             return [record_view(r) for r in db.execute("SELECT * FROM records WHERE uid=? ORDER BY ended DESC,id LIMIT 20 OFFSET ?",(u["id"],offset))]
         if path.startswith("/api/records/"):
             row=db.execute("SELECT * FROM records WHERE uid=? AND id=?",(u["id"],unquote(path[13:]))).fetchone()
             need(row,"记录不存在",404)
-            cfg=rule(db,row["version"])
             result=record_view(row,True)
+            try:
+                cfg=rule(db,row["version"])
+            except Problem:
+                return {**result,"checkpoints":result["facts"].get("assignedPoints",[]),"radius":0}
             return {**result,"checkpoints":result["facts"].get("assignedPoints",cfg[result["facts"]["zone"]+"_points"]),"radius":cfg["radius"]}
         if path=="/api/plan/weather":
             return campus_forecast()
@@ -619,7 +779,7 @@ def route(db,method,path,q,b,token):
                 return {"version":cfg["version"],"radius":cfg["radius"],"points":json.loads(previous["points"]),"limits":run_limits(cfg,zone,u["sex"])}
             cfg=rule(db)
             need(cfg.get("pointPools"),"管理员尚未发布必经点和途经点配置",409)
-            need(u["grade"] in cfg["targets"],"当前学生不在本规则适用范围",409)
+            need(not exemption(db,u) and u["grade"] in cfg["targets"],"当前学生不在本规则适用范围",409)
             if enforce_run_time() and os.getenv("CAMPUS_DEMO","1")!="1":
                 clock=now()
                 need(cfg["start"]<=str(clock.date())<=cfg["end"] and window(clock),

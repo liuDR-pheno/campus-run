@@ -1,0 +1,96 @@
+/* Shared student navigation fits the four destinations in the Android WebView. */
+main:not(.admin) nav { gap: 0; justify-content: space-between; }
+main:not(.admin) nav button { min-height: 48px; padding-inline: 3px; font-size: clamp(13px, 3.8vw, 16px); }
+.score-page {
+  --ink: #112f38;
+  --green: #086c57;
+  --mint: #89f2c1;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.score-page {
+  background: #f1f6f5;
+  padding: max(16px,env(safe-area-inset-top)) clamp(14px,4.6vw,24px) max(28px,env(safe-area-inset-bottom));
+  --accent: var(--green);
+}
+.score-page header { margin-bottom: 12px; }
+.score-page h1 { font-size: 30px; margin: 4px 0; }
+.score-page nav { margin-bottom: 16px; }
+.score-page button { min-height: 48px; }
+.score-page button:active { opacity: .72; }
+.score-page section { border-radius: 21px; box-shadow: 0 4px 18px #123c3e08; }
+.score-page h2 { margin: 0; font-size: 17px; }
+.score-page .quiet { color: var(--green); padding: 8px; }
+.score-page .score-hero {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background: linear-gradient(115deg,#102c38,#144942);
+  color: white;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 24px 20px;
+}
+.score-hero::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: repeating-radial-gradient(ellipse at 110% 122%,transparent 0 14px,#90ffe415 15px 16px);
+  mask-image: linear-gradient(90deg,transparent,#000);
+}
+.score-hero > div:first-child { min-width: 0; }
+.score-hero h2 { font-size: 15px; color: #d7e9e7; font-weight: 500; }
+.score-total { color: #cee1dd; }
+.score-total b { color: white; font-size: 52px; line-height: 1.35; letter-spacing: -.04em; }
+.score-hero p { overflow-wrap: anywhere; color: var(--mint); font-size: 14px; margin: 4px 0 0; }
+.score-ring {
+  position: relative;
+  isolation: isolate;
+  width: clamp(96px,29vw,132px);
+  aspect-ratio: 1;
+  flex: none;
+  display: grid;
+  place-content: center;
+  text-align: center;
+  border-radius: 50%;
+  background: conic-gradient(var(--mint) var(--angle),#ffffff26 0);
+}
+.score-ring::after { content: ""; position: absolute; inset: 9px; z-index: -1; background: #143e3e; border-radius: inherit; }
+.score-ring strong { font-size: clamp(22px,6.3vw,30px); }
+.score-ring span { font-size: 12px; color: #c4dfd9; }
+.score-label, .score-state { font-size: 13px; padding: 5px 10px; border-radius: 9px; background: #fff3d9; color: #804604; }
+.score-label, .score-state.counted { color: var(--green); background: #dff6ec; }
+.score-state.rejected { color: #a1321b; background: #ffede7; }
+.score-count { margin: 4px 0; color: #54666b; }
+.score-count b { font-size: 30px; color: var(--ink); }
+.week-switch { border-top: 1px solid #e4eeec; padding-top: 5px; margin-top: 10px; }
+.week-switch button { background: transparent; font: 26px/1 system-ui; padding: 0; width: 48px; color: var(--green); }
+.week-switch strong { font-size: 15px; }
+.score-days { display: grid; grid-template-columns: repeat(7,1fr); gap: 3px; margin: 4px 0 12px; }
+.score-days > div { display: grid; justify-items: center; gap: 6px; font-size: 13px; color: #52676c; }
+.score-days b { display: grid; place-items: center; color: var(--ink); border-radius: 50%; background: #f1f5f5; width: min(9vw,38px); aspect-ratio: 1; font-size: 14px; }
+.score-days .today b { outline: 2px solid var(--green); outline-offset: 1px; }
+.score-days .done b { background: var(--green); color: white; }
+.score-days i { height: 6px; width: 10px; }
+.score-days .done i { border: solid var(--green); border-width: 0 0 2px 2px; transform: rotate(-45deg); }
+.score-days .outside { visibility: hidden; }
+.score-week small { display: block; text-align: center; font-size: 12px; }
+.score-page .score-list, .score-page .score-detail { padding-top: 8px; }
+.score-list ul { list-style: none; padding: 0; margin: 0; }
+.score-record { display: grid; gap: 6px; width: 100%; text-align: left; background: white; border-top: 1px solid #e5eeec; border-radius: 0; padding: 14px 0; font-weight: 400; }
+.score-record strong { font-size: 20px; color: var(--ink); }
+.score-reason { font-size: 14px; line-height: 1.6; color: #42565c; }
+.score-link { width: 100%; color: var(--green); background: #eff8f5; font-size: 14px; }
+.score-empty { padding: 22px 0 32px; color: var(--muted); text-align: center; font-size: 14px; }
+.score-detail { overflow-wrap: anywhere; }
+.score-detail ul { line-height: 1.8; margin: 6px 0 14px; padding-left: 20px; }
+.score-detail p { background: #f0f6f5; padding: 12px; border-radius: 10px; }
+.score-metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.score-metrics strong { display: block; font-size: clamp(16px,5vw,22px); margin-top: 5px; }
+@media(max-width: 360px) {
+  main:not(.admin) { padding-inline: 12px; }
+  .score-page section:not(.map-panel) { padding-inline: 13px; }
+}

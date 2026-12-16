@@ -1,6 +1,6 @@
 const {chromium}=require(process.env.CAMPUS_PLAYWRIGHT || 'playwright');
 (async()=>{
-const browser=await chromium.launch({headless:true,args:['--enable-unsafe-swiftshader'],executablePath:'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'});
+const browser=await chromium.launch({headless:true,args:['--enable-unsafe-swiftshader'],executablePath:process.env.CAMPUS_BROWSER || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'});
 try{
  const context=await browser.newContext({viewport:{width:390,height:844}});
  const page=await context.newPage();
@@ -32,6 +32,15 @@ try{
  await page.waitForTimeout(500);
  await page.getByRole('button',{name:'刷新'}).click();
  await page.getByText('已计入',{exact:true}).waitFor();
+ await page.getByRole('button',{name:'计分进度',exact:true}).click();
+ await page.locator('.score-record').waitFor();
+ await page.getByText('2.5%',{exact:true}).waitFor();
+ await page.getByLabel('上一周').click();
+ await page.locator('.score-empty').waitFor();
+ await page.getByLabel('下一周').click();
+ await page.locator('.score-record').click();
+ await page.getByRole('button',{name:'返回计分进度'}).click();
+ await page.locator('.score-record').waitFor();
  await page.getByRole('button',{name:'智能计划',exact:true}).click();
  await page.getByLabel('你的日程').fill('周五晚上有空，周六下午有空');
  await page.getByRole('button',{name:'发送',exact:true}).click();
@@ -47,6 +56,13 @@ try{
  await page.getByLabel('理由').fill('界面联调验证');
  await page.getByRole('button',{name:'提交复核决定'}).click();
  await page.getByText('未计入',{exact:true}).waitFor();
+ await page.getByRole('button',{name:'退出'}).click();
+ await page.getByRole('button',{name:'学生',exact:true}).click();
+ await page.getByRole('button',{name:'登录',exact:true}).click();
+ await page.getByRole('button',{name:'计分进度',exact:true}).click();
+ await page.getByText('0%',{exact:true}).waitFor();
+ await page.locator('.score-record').click();
+ await page.getByText('复核意见 · 界面联调验证',{exact:true}).waitFor();
  if(errors.length)throw Error(errors.join('; '));
  console.log('界面端到端检查通过');
 }finally{await browser.close()}
