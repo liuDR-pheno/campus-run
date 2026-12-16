@@ -74,7 +74,7 @@ class CampusAcceptance(unittest.TestCase):
                     "completed":True,"cadence":cadence,"points":[[*p,(dt+timedelta(minutes=5*i)).isoformat()] for i,p in enumerate(vertices)]}
         one=record("run-1",start)
         saved=self.call("/records",one,student)
-        self.assertEqual(saved["status"],"pending")
+        self.assertEqual(saved["status"],"counted")
         with ThreadPoolExecutor(max_workers=10) as pool:
             results=list(pool.map(lambda _:self.call("/records",one,student),range(20)))
         self.assertTrue(all(r["id"]=="run-1" for r in results))
@@ -94,12 +94,12 @@ class CampusAcceptance(unittest.TestCase):
         self.assertEqual(len(rows),4)
         self.assertEqual(rows["early-end"]["status"],"rejected")
         self.assertIn("距离不足",rows["early-end"]["reason"])
-        self.assertEqual([rows[k]["status"] for k in ("run-1","run-2","missing-cadence")],["counted","rejected","waiting"])
-        self.assertEqual(self.call("/progress",token=student)["total"],1)
+        self.assertEqual([rows[k]["status"] for k in ("run-1","run-2","missing-cadence")],["counted","rejected","counted"])
+        self.assertEqual(self.call("/progress",token=student)["total"],2)
         slots=[(start+timedelta(days=i,hours=1)).isoformat() for i in range(1,101)]
         self.assertEqual(self.call("/plan/draft",{"slots":[]},student)["status"],"unreachable")
         a=self.call("/plan/draft",{"slots":slots},student)
-        self.assertGreaterEqual(len(a["items"]),39)
+        self.assertGreaterEqual(len(a["items"]),38)
         self.call("/plan/cancel",{"id":a["id"]},student)
         self.assertEqual(self.call("/plan",token=student)["version"],0)
         drafts=[self.call("/plan/draft",{"slots":slots},student)["id"] for _ in range(2)]
@@ -122,7 +122,7 @@ class CampusAcceptance(unittest.TestCase):
         self.call("/admin/review",decision,admin)
         self.call("/admin/review",decision,admin)
         self.call("/admin/review",dict(decision,id="review-2"),admin,expected=409)
-        self.assertEqual(self.call("/progress",token=student)["total"],0)
+        self.assertEqual(self.call("/progress",token=student)["total"],1)
         self.assertEqual(sum(a["action"]=="review" for a in self.call("/admin/audit",token=admin)),1)
         self.call("/logout",{},student)
         self.call("/me",token=student,expected=401)

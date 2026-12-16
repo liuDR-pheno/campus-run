@@ -6,6 +6,7 @@ if [[ -f schedule-ocr.swift ]] && command -v swiftc >/dev/null; then
   mkdir -p "$ocr_dir"
   swiftc schedule-ocr.swift -o "$ocr_dir/schedule-ocr"
 fi
+export CAMPUS_SKIP_RUN_TIME="${CAMPUS_SKIP_RUN_TIME:-0}"
 export CAMPUS_DEMO="${CAMPUS_DEMO:-1}"
 python3 - <<'PY'
 import os
@@ -25,7 +26,7 @@ config=dict(Label="cn.edu.campusrunning.local",
             WorkingDirectory=str(dest),RunAtLoad=True,KeepAlive=True,
             StandardOutPath=str(dest/"data/local.log"),
             StandardErrorPath=str(dest/"data/local-error.log"),
-            EnvironmentVariables={"CAMPUS_HOST":"127.0.0.1","CAMPUS_PORT":"8765","CAMPUS_DEMO":os.environ["CAMPUS_DEMO"]})
+            EnvironmentVariables={"CAMPUS_HOST":"127.0.0.1","CAMPUS_PORT":"8765","CAMPUS_DEMO":os.environ["CAMPUS_DEMO"],"CAMPUS_SKIP_RUN_TIME":os.environ["CAMPUS_SKIP_RUN_TIME"]})
 with agent.open("wb") as f:
     plistlib.dump(config,f)
 PY

@@ -7,7 +7,7 @@ let campusMap;
 function mapPanel() {
  return `<section class="map-panel"><div id="campus-map" aria-label="校园地图与跑步轨迹"></div>
  <div class="map-tools"><button type="button" id="map-focus">查看全程</button>
- <span class="map-key"><i></i>跑步轨迹</span><span class="map-key"><i></i>考勤范围</span></div>
+ <span class="map-key"><i></i>跑步轨迹</span><span class="map-key required"><i></i>必经点</span><span class="map-key via"><i></i>途经点</span></div>
  <small id="map-status" role="status"></small></section>`;
 }
 
@@ -32,8 +32,8 @@ function mapFeatures(model) {
  const positions=points.map(lngLat);
  const hits=checks.map(p=>points.some(v=>distance(p,v)<=radius));
  const features=checks.flatMap((p,i)=>[
-  feature('Polygon',[rangeRing(p,radius)],{kind:'range',hit:hits[i]}),
-  feature('Point',lngLat(p),{kind:'checkpoint',hit:hits[i],label:(model.labels[i]||'考勤点 '+(i+1))+(hits[i]?' · 已到访':' · 未到访')})
+  feature('Polygon',[rangeRing(p,radius)],{kind:'range',hit:hits[i],required:model.labels[i]==='必经点'}),
+  feature('Point',lngLat(p),{kind:'checkpoint',hit:hits[i],required:model.labels[i]==='必经点',label:(model.labels[i]||'考勤点 '+(i+1))+(hits[i]?' · 已到访':' · 未到访')})
  ]);
  if(positions.length>1)features.push(feature('LineString',positions,{kind:'route'}));
  if(positions.length) {
@@ -58,14 +58,14 @@ function focusMap(model,full=false) {
 function mountOverlay(model) {
  const m=model.map;
  m.addSource('run-data',{type:'geojson',data:mapFeatures(model)});
- const color=['case',['boolean',['get','hit'],false],'#197443','#2256a6'];
+ const color=['case',['boolean',['get','required'],false],'#aa3516','#2256a6'];
  const kind=name=>['==',['get','kind'],name];
  m.addLayer({id:'check-range',type:'fill',source:'run-data',filter:kind('range'),paint:{'fill-color':color,'fill-opacity':.19}});
  m.addLayer({id:'check-outline',type:'line',source:'run-data',filter:kind('range'),paint:{'line-color':color,'line-width':1.5}});
  m.addLayer({id:'running-line',type:'line',source:'run-data',filter:kind('route'),layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':'#bc3d1a','line-width':5}});
  m.addLayer({id:'run-points',type:'circle',source:'run-data',filter:['==',['geometry-type'],'Point'],paint:{
   'circle-radius':7,'circle-color':['match',['get','kind'],'checkpoint',color,'start','#197443','#bc3d1a'],
-  'circle-stroke-width':2,'circle-stroke-color':'#ffffff'
+  'circle-stroke-width':['case',['boolean',['get','hit'],false],4,2],'circle-stroke-color':['case',['boolean',['get','hit'],false],'#197443','#ffffff']
  }});
  m.on('click','run-points',event=>{
   const item=event.features[0];
