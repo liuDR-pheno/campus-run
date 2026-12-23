@@ -46,7 +46,7 @@ try{
  await page.getByLabel('决定').selectOption('invalid');
  await page.getByLabel('理由').fill('界面联调验证');
  await page.getByRole('button',{name:'提交复核决定'}).click();
- await page.getByText('未计入',{exact:true}).waitFor();
+ await page.getByRole('listitem').getByText('未计入',{exact:true}).waitFor();
  if(errors.length)throw Error(errors.join('; '));
  console.log('界面端到端检查通过');
 }finally{await browser.close()}

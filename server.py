@@ -26,6 +26,7 @@ RULE = {"start":"2026-09-14","end":"2026-12-31","targets":{"2024":40,"2025":40,"
         "radius":35,"a_male":2500,"a_female":2000,"b_male":3000,"b_female":2500}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, name TEXT, role TEXT, grade TEXT, sex TEXT, salt TEXT, password TEXT, course TEXT);
+CREATE TABLE IF NOT EXISTS login_failures(uid TEXT PRIMARY KEY, count INTEGER NOT NULL, locked_until INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, uid TEXT, expires INTEGER);
 CREATE TABLE IF NOT EXISTS rules(version INTEGER PRIMARY KEY, config TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS records(uid TEXT, id TEXT, facts TEXT, version INTEGER, day TEXT, ended TEXT,
@@ -103,6 +104,8 @@ def run_limits(cfg,zone,sex):
 def enforce_run_time():
     return os.getenv("CAMPUS_SKIP_RUN_TIME","0")!="1"
 
+MISSING_CADENCE = "缺少步频，补齐后重新认定"
+
 def assess(row,user,cfg):
     f=json.loads(row["facts"])
     pts=f["points"]
@@ -137,9 +140,11 @@ def assess(row,user,cfg):
     pmin,pmax=(3,10) if zone=="a" else (5,16)
     if not pmin<=pace<=pmax:
         return "rejected","配速超出当前规则范围"
-    if f.get("cadence") is not None and not 40<=f["cadence"]<=300:
+    if f.get("cadence") is None:
+        return "pending",MISSING_CADENCE
+    if not 40<=f["cadence"]<=300:
         return "rejected","步频超出 40–300 步/分钟"
-    return "eligible",("符合跑步规则，设备未提供步频" if f.get("cadence") is None else "符合跑步规则")
+    return "eligible","符合跑步规则"
 def reconcile(db,uid,day):
     rows=db.execute("SELECT * FROM records WHERE uid=? AND day=? ORDER BY ended,id",(uid,day)).fetchall()
     banned=db.execute("SELECT 1 FROM sanctions WHERE uid=?",(uid,)).fetchone()
@@ -163,7 +168,7 @@ def background():
         try:
             with connect() as db:
                 db.execute("BEGIN IMMEDIATE")
-                pending=db.execute("SELECT DISTINCT uid,day FROM records WHERE status='pending' LIMIT 100").fetchall()
+                pending=db.execute("SELECT DISTINCT uid,day FROM records WHERE status='pending' AND reason<>? LIMIT 100",(MISSING_CADENCE,)).fetchall()
                 for row in pending:
                     reconcile(db,row["uid"],row["day"])
         except sqlite3.Error as e:
@@ -223,7 +228,17 @@ def intake(db,u,b):
     facts=dumps(data)
     row=db.execute("SELECT * FROM records WHERE uid=? AND id=?",(u["id"],rid)).fetchone()
     if row:
-        need(row["facts"]==facts and row["version"]==version,"同一记录编号的内容发生变化",409)
+        old=json.loads(row["facts"])
+        same_base=dict(old,cadence=None)==dict(data,cadence=None)
+        cadence_match=old.get("cadence")==cadence
+        supplement=(same_base and old.get("cadence") is None and cadence is not None
+                    and row["status"]=="pending" and row["reason"]==MISSING_CADENCE)
+        need(row["version"]==version and same_base and (cadence_match or supplement),
+             "同一记录编号的内容发生变化",409)
+        if supplement:
+            db.execute("UPDATE records SET facts=? WHERE uid=? AND id=?",(facts,u["id"],rid))
+            reconcile(db,u["id"],row["day"])
+            row=db.execute("SELECT * FROM records WHERE uid=? AND id=?",(u["id"],rid)).fetchone()
         return record_view(row)
     dist=sum(meters(a,z) for i,(a,z) in enumerate(zip(points,points[1:]))
              if i+1 not in breaks and (not data.get("gpsCapture") or (times[i+1]-times[i]).total_seconds()<=30))
@@ -352,16 +367,61 @@ def read_plan(row):
     saved=json.loads(row["items"])
     return saved if isinstance(saved,dict) else {"items":saved,"reasons":{}}
 
+def local_adjustment(text, clock):
+    if not re.search(r"没跑|缺跑|没空|调整|改期",text):
+        return None
+    blocked,available=[],[]
+    for fragment in re.split(r"[，,。；;\n]+",text):
+        line=fragment.strip(" ？?")
+        if not line or re.fullmatch(r"(?:请)?(?:帮我)?(?:调整|改期)(?:一下)?",line):
+            continue
+        match=re.fullmatch(r"(今天|明天|(?:下周|本周|周)[一二三四五六日天])\s*(.*)",line)
+        if not match:
+            return None
+        label,detail=match.groups()
+        day=clock.date()
+        if label=="明天":
+            day+=timedelta(days=1)
+        elif label!="今天":
+            weekday="一二三四五六日".index(label[-1].replace("天","日"))
+            offset=weekday-day.weekday()
+            day+=timedelta(days=offset+7 if label.startswith("下周") else
+                           offset if label.startswith("本周") else offset%7)
+        date=day.isoformat()
+        if re.fullmatch(r"(?:也)?(?:没跑|缺跑|没空|不方便)",detail):
+            blocked.append(date)
+        elif re.search(r"可以|有空|空闲",detail):
+            available.append(date+" "+normalize_schedule_line(detail)+" 有空")
+        else:
+            return None
+    return {"blocked":blocked,"schedule":"\n".join(available)} if blocked else None
+
 def draft(db,u,b):
     cfg=rule(db)
     current=db.execute("SELECT * FROM plans WHERE uid=?",(u["id"],)).fetchone()
     version=current["version"] if current else 0
     need(not db.execute("SELECT 1 FROM sanctions WHERE uid=?",(u["id"],)).fetchone(),"本学期认定已清零，无法生成计划",409)
     from_schedule="schedule" in b
+    old_plan=read_plan(current)
+    old=old_plan["items"]
+    adjustment=b.get("adjustment",False)
+    need(type(adjustment) is bool,"调整标记无效")
     slot_reasons={}
-    sessions=schedule_slots(b["schedule"],cfg,now(),slot_reasons) if from_schedule else b["slots"]
+    clock=now()
+    if from_schedule:
+        sessions=schedule_slots(b["schedule"],cfg,clock,slot_reasons) if b["schedule"] or not adjustment else []
+    else:
+        sessions=b["slots"]
+    if adjustment:
+        available_days={str(timestamp(s).date()) for s in sessions}
+        sessions=list(sessions)+[s for s in old if str(timestamp(s).date()) not in available_days]
+        slot_reasons={**old_plan["reasons"],**slot_reasons}
     need(isinstance(sessions,list) and len(sessions)<=200,"可用时段无效")
-    blocked=set(b.get("blocked",[]))
+    unavailable=b.get("blocked",[])
+    need(isinstance(unavailable,list) and len(unavailable)<=200 and
+         all(isinstance(day,str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}",day) for day in unavailable),
+         "不可用日期无效")
+    blocked=set(unavailable)
     remaining=max(0,progress(db,u)["target"]-progress(db,u)["total"])
     used={r[0] for r in db.execute("SELECT day FROM records WHERE uid=? AND status='counted'",(u["id"],))}
     by_day={}
@@ -371,34 +431,42 @@ def draft(db,u,b):
         same_window=window(slot) and window(slot)==window(end)
         if slot>now() and k not in blocked|used and cfg["start"]<=k<=cfg["end"] and end.date()==slot.date() and same_window:
             by_day.setdefault(k,slot.isoformat())
-    if from_schedule and not by_day:
+    if from_schedule and not by_day and not adjustment:
         return {"status":"unreachable","reason":"这些日期没有符合校规且连续 50 分钟的空闲时段，请补充其他日程。"}
     if not from_schedule and len(by_day)<remaining:
         return {"status":"unreachable","reason":f"还差 {remaining} 次，截止前只有 {len(by_day)} 个可用日期"}
-    items=[]
-    first=now().date()
-    monday=first-timedelta(days=first.weekday())
-    last=datetime.fromisoformat(cfg["end"]).date()
-    while monday+timedelta(days=6)<=last:
-        week_days=[str(monday+timedelta(days=i)) for i in range(7)]
-        deficit=max(0,3-sum(day in used for day in week_days))
-        candidates=[by_day[day] for day in week_days if day in by_day]
-        if not from_schedule and len(candidates)<deficit:
-            return {"status":"unreachable","reason":f"{monday:%m月%d日}所在周还需 {deficit} 次，只有 {len(candidates)} 个可用日"}
-        items.extend(candidates[:deficit])
-        monday+=timedelta(days=7)
-    items=sorted(items+[v for v in by_day.values() if v not in items][:max(0,remaining-len(items))])
+    if adjustment:
+        # Keep valid appointments and apply only the dates explicitly supplied.
+        items=sorted(by_day.values())
+    else:
+        items=[]
+        first=now().date()
+        monday=first-timedelta(days=first.weekday())
+        last=datetime.fromisoformat(cfg["end"]).date()
+        while monday+timedelta(days=6)<=last:
+            week_days=[str(monday+timedelta(days=i)) for i in range(7)]
+            deficit=max(0,3-sum(day in used for day in week_days))
+            candidates=[by_day[day] for day in week_days if day in by_day]
+            if not from_schedule and len(candidates)<deficit:
+                return {"status":"unreachable","reason":f"{monday:%m月%d日}所在周还需 {deficit} 次，只有 {len(candidates)} 个可用日"}
+            items.extend(candidates[:deficit])
+            monday+=timedelta(days=7)
+        items=sorted(items+[v for v in by_day.values() if v not in items][:max(0,remaining-len(items))])
     note=""
     if from_schedule:
         note="避开日程冲突和校方禁跑时段，每次预留 50 分钟，优先安排傍晚或早晨。只有忙碌安排的日期，按当天其余时段可用处理，请核对。"
         if len(by_day)<remaining:
             note+=f"学期还差 {remaining} 次，所给日程最多可安排 {len(by_day)} 次。"
     key=secrets.token_urlsafe(18)
-    old=read_plan(current)["items"]
+    if adjustment:
+        note="已避开不可用日期。保留仍可执行的原安排，并按空闲时段更新。"
+        if len(items)<remaining:
+            note+=f"学期还差 {remaining} 次，本次能安排 {len(items)} 次。"
+        items=sorted(items+[slot for slot in old if str(timestamp(slot).date()) in used])
     reasons={slot:slot_reasons.get(slot,"此时段符合校方时段和每日次数限制，预留 50 分钟。") for slot in items}
     snapshot=dumps({"items":items,"reasons":reasons,"target":rule(db)["version"],"progress":progress_stamp(db,u["id"])})
     db.execute("INSERT INTO drafts VALUES(?,?,?,?,NULL,?)",(key,u["id"],version,snapshot,int(time.time())+900))
-    return {"id":key,"status":"draft","items":items,"previous":old,"version":version,"remaining":remaining,"note":note,"reasons":reasons}
+    return {"id":key,"status":"draft","items":items,"previous":old,"version":version,"remaining":remaining,"note":note,"reasons":reasons,"adjustment":adjustment}
 def progress_stamp(db,uid):
     return [r[0] for r in db.execute("SELECT day FROM records WHERE uid=? AND status='counted' ORDER BY day",(uid,))]
 
@@ -510,7 +578,25 @@ def route(db,method,path,q,b,token):
         uid,pw=b["id"],b["password"]
         need(isinstance(uid,str) and isinstance(pw,str) and len(pw)<=128,"账号或密码不正确",401)
         u=db.execute("SELECT * FROM users WHERE id=?",(uid,)).fetchone()
-        need(u and secrets.compare_digest(u["password"],password(u["salt"],pw)),"账号或密码不正确",401)
+        need(u,"账号或密码不正确",401)
+        valid=secrets.compare_digest(u["password"],password(u["salt"],pw))
+        db.execute("BEGIN IMMEDIATE")
+        attempt=db.execute("SELECT count,locked_until FROM login_failures WHERE uid=?",(uid,)).fetchone()
+        clock=int(time.time())
+        locked_until=attempt["locked_until"] if attempt else 0
+        if locked_until>clock:
+            raise Problem(429,f"账号暂时锁定，请在 {(locked_until-clock+59)//60} 分钟后重试。")
+        if not valid:
+            failures=(attempt["count"] if attempt and not locked_until else 0)+1
+            until=clock+900 if failures>=5 else 0
+            db.execute("""INSERT INTO login_failures VALUES(?,?,?) ON CONFLICT(uid)
+                          DO UPDATE SET count=excluded.count,locked_until=excluded.locked_until""",
+                       (uid,failures,until))
+            db.commit()
+            if until:
+                raise Problem(429,"账号暂时锁定，请在 15 分钟后重试。")
+            raise Problem(401,"账号或密码不正确")
+        db.execute("DELETE FROM login_failures WHERE uid=?",(uid,))
         token=secrets.token_urlsafe(32)
         db.execute("INSERT INTO sessions VALUES(?,?,?)",(token,uid,int(time.time())+43200))
         return {"token":token,"role":u["role"]}
@@ -555,10 +641,19 @@ def route(db,method,path,q,b,token):
             audit(db,secrets.token_hex(12),u["id"],"rule",{"version":version})
             return rule(db,version)
         if method=="GET" and path=="/api/admin/records":
-            uid=q.get("student",[""])[0]
+            uid=q.get("student",[""])[0].strip()
+            name=q.get("name",[""])[0].strip()
+            day=q.get("day",[""])[0].strip()
+            status=q.get("status",[""])[0]
             offset=max(0,int(q.get("page",[1])[0])-1)*20
-            where="WHERE uid=?" if uid else ""
-            rows=db.execute(f"SELECT * FROM records {where} ORDER BY ended DESC,id LIMIT 20 OFFSET ?",([uid] if uid else [])+[offset]).fetchall()
+            conditions,params=[],[]
+            for value,clause in ((uid,"uid=?"),(name,"uid IN (SELECT id FROM users WHERE instr(name,?)>0)"),
+                                 (day,"day=?"),(status,"status=?")):
+                if value:
+                    conditions.append(clause)
+                    params.append(value)
+            where="WHERE "+" AND ".join(conditions) if conditions else ""
+            rows=db.execute(f"SELECT * FROM records {where} ORDER BY ended DESC,id LIMIT 20 OFFSET ?",params+[offset]).fetchall()
             return [record_view(r) for r in rows]
         if method=="GET" and path=="/api/admin/audit":
             return [dict(r) for r in db.execute("SELECT * FROM audit ORDER BY created DESC LIMIT 100")]
@@ -636,7 +731,10 @@ def route(db,method,path,q,b,token):
         if path=="/api/plan/ocr":
             return read_schedule_photo(b["image"])
         if path=="/api/plan/interpret":
-            return interpret_schedule(b["schedule"])
+            text=b["schedule"]
+            # Interpret explicit relative-day adjustments consistently with the test clock.
+            parsed=local_adjustment(text,now()) if isinstance(text,str) and len(text)<=3000 else None
+            return {"status":"adjustment",**parsed} if parsed else interpret_schedule(text)
         if path=="/api/plan/draft":
             return draft(db,u,b)
         if path=="/api/plan/confirm":

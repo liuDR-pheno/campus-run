@@ -86,15 +86,16 @@ class CampusAcceptance(unittest.TestCase):
         short["completed"]=False
         self.call("/records",short,student)
         self.call("/records",record("missing-cadence",start+timedelta(days=1),None),student)
-        for _ in range(60):
-            rows={r["id"]:r for r in self.call("/records",token=student)}
-            if all(r["status"]!="pending" for r in rows.values()):
-                break
-            time.sleep(.05)
+        rows={r["id"]:r for r in self.call("/records",token=student)}
         self.assertEqual(len(rows),4)
         self.assertEqual(rows["early-end"]["status"],"rejected")
         self.assertIn("距离不足",rows["early-end"]["reason"])
-        self.assertEqual([rows[k]["status"] for k in ("run-1","run-2","missing-cadence")],["counted","rejected","counted"])
+        self.assertEqual([rows[k]["status"] for k in ("run-1","run-2","missing-cadence")],["counted","rejected","pending"])
+        self.assertIn("缺少步频",rows["missing-cadence"]["reason"])
+        self.assertEqual(self.call("/progress",token=student)["total"],1)
+        supplemented=record("missing-cadence",start+timedelta(days=1))
+        self.assertEqual(self.call("/records",supplemented,student)["status"],"counted")
+        self.assertEqual(self.call("/records",supplemented,student)["status"],"counted")
         self.assertEqual(self.call("/progress",token=student)["total"],2)
         slots=[(start+timedelta(days=i,hours=1)).isoformat() for i in range(1,101)]
         self.assertEqual(self.call("/plan/draft",{"slots":[]},student)["status"],"unreachable")

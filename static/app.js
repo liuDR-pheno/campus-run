@@ -364,7 +364,11 @@ async function plan(){
  <section class="schedule-composer"><h2>告诉我你的日程，我来帮你规划。</h2><form onsubmit="act(()=>generate(event))"><label class="schedule-input"><textarea name="schedule" aria-label="你的日程" maxlength="3000" placeholder="周三下午有课，周五晚上有空…">${esc(scheduleText)}</textarea></label>
  <div class="schedule-actions"><label class="schedule-upload">上传课表<input type="file" aria-label="上传课表" accept="image/jpeg,image/png,image/webp" onchange="act(()=>readScheduleImage(this))"></label><button class="primary">发送</button></div>
  <details id="ocr-review" hidden><summary>查看图片识别原文</summary><pre id="ocr-text"></pre></details>
- </form><div id="plan-reply" role="status"></div></section>
+ </form><div id="plan-reply" role="status"></div>
+ <details id="manual-plan"><summary>手动调整</summary><form onsubmit="act(()=>manualAdjustment(event))">
+ <label>不能跑的日期<input name="blocked" type="date"></label><label>有空的日期<input name="day" type="date"></label>
+ <label>空闲开始<input name="from" type="time"></label><label>空闲结束<input name="to" type="time"></label>
+ <button>预览调整</button></form></details></section>
  <section><h2>当前计划</h2>${saved.items.length?showSlots(saved.items,saved.reasons):'<p class="muted">还没有生效计划。</p>'}</section>`);
  if(saved.items.length)void hydrateRunWeather();
 }
@@ -452,18 +456,43 @@ async function generate(e){
  try {
   const interpreted=await api('/plan/interpret',{schedule:scheduleText});
   if(interpreted.status==='clarify'){reply.textContent=interpreted.message;return;}
-  draft=await api('/plan/draft',{schedule:interpreted.schedule||scheduleText});
+  const input=interpreted.status==='adjustment'
+   ? {adjustment:true,schedule:interpreted.schedule,blocked:interpreted.blocked}
+   : {schedule:interpreted.schedule||scheduleText};
+  draft=await api('/plan/draft',input);
   if(interpreted.status==='fallback'&&draft.status==='draft'){
    draft.note='模型暂不可用，已用本地规则处理。 '+(draft.note||'');
   }
  }
- catch(error){reply.textContent=error.message;throw error;}
+ catch(error){
+  reply.textContent=error.message;
+  document.querySelector('#manual-plan').open=true;
+  return;
+ }
+ showPlanDraft(reply);
+}
+async function manualAdjustment(e){
+ e.preventDefault();
+ const {blocked,day,from,to}=Object.fromEntries(new FormData(e.target));
+ const reply=document.querySelector('#plan-reply');
+ if((day||from||to)&&!(day&&from&&to&&from<to)){
+  reply.textContent='请填写空闲日期和完整的起止时间。';return;
+ }
+ if(!blocked&&!day){reply.textContent='请填写不能跑的日期或有空的时间。';return;}
+ try {
+  draft=await api('/plan/draft',{adjustment:true,blocked:blocked?[blocked]:[],schedule:day?day+' '+from+'–'+to+' 有空':''});
+  showPlanDraft(reply);
+ }catch(error){reply.textContent=error.message;}
+}
+function showPlanDraft(reply){
  if(draft.status==='unreachable'){
   reply.textContent=draft.reason;return;
  }
  const removed=draft.previous.filter(v=>!draft.items.includes(v));
+ const added=draft.items.filter(v=>!draft.previous.includes(v));
  set(renderHeader('计划预览','确认后生效',false)+`<section class="warm"><h2>拟安排 ${draft.items.length} 次</h2><p>${esc(draft.note||"安排在可用日，每天最多 1 次。")}</p></section>
  ${removed.length?'<section><h2>移除</h2>'+showSlots(removed)+'</section>':''}
+ ${draft.adjustment?'<section><h2>调整明细</h2>'+ (added.length?'<h3>新增时间</h3>'+showSlots(added):'<p>没有新增时间。</p>')+'</section>':''}
  <section><h2>跑步安排</h2>${showSlots(draft.items,draft.reasons||{})}<small>南湖校区小时预报 · Open-Meteo</small></section>
  <section><h2>跑前准备</h2><ul class="run-prep"><li>先快走几分钟热身，跑完放慢脚步再停。</li><li>跑前喝几口水，跑后按口渴程度补水。</li><li>刚吃完正餐先缓一缓。空腹又觉得饿，可以少量吃点容易消化的食物。</li></ul></section>
  <div class="stack"><button class="primary" onclick="act(savePlan)">确认保存</button><button onclick="act(cancelPlan)">取消</button></div>`);
@@ -471,14 +500,20 @@ async function generate(e){
 }
 async function savePlan(){await api('/plan/confirm',{id:draft.id});draft=null;notify('计划已保存');await render('plan')}
 async function cancelPlan(){await api('/plan/cancel',{id:draft.id});draft=null;await render('plan')}
-let adminFilter='', adminPage=1;
+let adminFilter={}, adminPage=1;
+function searchAdmin(e){e.preventDefault();adminFilter=Object.fromEntries(new FormData(e.target));adminPage=1;go('admin');}
 async function admin(){
- const [r,items]=await Promise.all([api('/admin/rules'),api('/admin/records?student='+encodeURIComponent(adminFilter)+'&page='+adminPage)]);
+ const [r,items]=await Promise.all([api('/admin/rules'),api('/admin/records?'+new URLSearchParams({...adminFilter,page:adminPage}))]);
  const json={...r};delete json.version;
  set(renderHeader('运营管理',me.name)+`<section><div class="row"><h2>跑步规则</h2><span class="chip">版本 ${r.version}</span></div>
  <form onsubmit="act(()=>publish(event,${r.version}))"><details><summary>编辑距离、年级目标与考勤点</summary><label>地图选点<select name="mapZone"><option value="a">速度跑 A 区</option><option value="b">距离跑 B 区</option></select></label><button type="button" onclick="act(()=>editCheckpoints(this.form))">打开选点地图</button><label>点位类型<select name="pointKind"><option value="required">必经点池</option><option value="via">途经点池</option></select></label><div id="point-picker"></div><label>规则配置<textarea name="config" rows="12" required>${esc(JSON.stringify(json,null,2))}</textarea></label><button class="primary">发布新版本</button></details></form>
  <form onsubmit="act(()=>oldRule(event))"><div class="row"><label>历史版本<input type="number" min="1" name="version" required></label><button>查询</button></div></form><pre id="oldRule"></pre></section>
- <section><h2>校园跑记录</h2><form onsubmit="event.preventDefault();adminFilter=this.student.value;adminPage=1;go('admin')" class="row"><input name="student" value="${esc(adminFilter)}" aria-label="学号" placeholder="按学号查询"><button>查询</button></form>
+ <section><h2>校园跑记录</h2><form onsubmit="searchAdmin(event)"><div class="row">
+ <label>学号<input name="student" value="${esc(adminFilter.student)}" placeholder="按学号查询"></label>
+ <label>姓名<input name="name" value="${esc(adminFilter.name)}" placeholder="按姓名查询"></label>
+ <label>日期<input name="day" type="date" value="${esc(adminFilter.day)}"></label>
+ <label>状态<select name="status">${Object.entries({'':'全部',...statuses}).filter(([key])=>key!=='waiting').map(([value,label])=>`<option value="${value}" ${adminFilter.status===value?'selected':''}>${label}</option>`).join('')}</select></label>
+ <button>查询</button></div></form>
  <ul class="list">${items.map(r=>`<li><div class="row"><strong>${esc(r.uid)} · ${km(r.distance)} km</strong><span class="chip">${statuses[r.status]}</span></div>
  <small>${dateTime(r.ended)} · ${esc(r.reason)} · 规则 ${r.version}</small><details><summary>发起复核</summary>
  <form data-student="${esc(r.uid)}" data-record="${esc(r.id)}" data-revision="${r.revision}" onsubmit="act(()=>review(event))"><label>决定<select name="action"><option value="valid">复核通过</option><option value="invalid">复核不通过</option><option value="cheat">校方核实作弊 · 清零</option></select></label><label>理由<input name="reason" maxlength="500" required></label><button>提交复核决定</button></form></details></li>`).join('')||'<li>暂无记录</li>'}</ul>
