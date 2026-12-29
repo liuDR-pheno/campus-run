@@ -142,3 +142,13 @@ a { color:var(--accent); }
 .slot-weather { display:block; line-height:1.5; }
 .run-prep { margin:0; padding-inline-start:20px; }
 .run-prep li { margin-block:5px; line-height:1.55; }
+
+.plan-messages { display:grid; gap:8px; }
+.plan-message { justify-self:start; max-width:90%; margin:0; padding:8px 12px; border-radius:12px; background:var(--canvas); overflow-wrap:anywhere; }
+.plan-message-user { justify-self:end; background:var(--accent-soft); }
+.plan-messages:not(:empty) { margin-bottom:12px; }
+.plan-choices:not(:empty) { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px; }
+.plan-choices button { padding:6px 10px; border:1px solid var(--line); }
+#plan-reply:not(:empty) { margin-bottom:10px; color:var(--muted); }
+#plan-preview:empty { display:none; }
+.plan-draft .row { margin-top:12px; }

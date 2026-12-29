@@ -11,10 +11,13 @@ import secrets
 import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta
+from contextlib import closing
+from datetime import date, datetime, timedelta
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+from plan_assistant import candidate_slots, parse_message
 
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.getenv("CAMPUS_DB", ROOT / "data" / "campus.sqlite3"))
@@ -104,10 +107,10 @@ def run_limits(cfg,zone,sex):
 def enforce_run_time():
     return os.getenv("CAMPUS_SKIP_RUN_TIME","0")!="1"
 
+AWAITING_SCORE = "已接收，待认定"
 MISSING_CADENCE = "缺少步频，补齐后重新认定"
 
-def assess(row,user,cfg):
-    f=json.loads(row["facts"])
+def assess(row,user,cfg,f):
     pts=f["points"]
     start,end=timestamp(pts[0][2]),timestamp(pts[-1][2])
     zone=f["zone"]
@@ -146,12 +149,17 @@ def assess(row,user,cfg):
         return "rejected","步频超出 40–300 步/分钟"
     return "eligible","符合跑步规则"
 def reconcile(db,uid,day):
-    rows=db.execute("SELECT * FROM records WHERE uid=? AND day=? ORDER BY ended,id",(uid,day)).fetchall()
+    rows=[(row,json.loads(row["facts"])) for row in
+          db.execute("SELECT * FROM records WHERE uid=? AND day=? ORDER BY ended,id",(uid,day))]
     banned=db.execute("SELECT 1 FROM sanctions WHERE uid=?",(uid,)).fetchone()
     user=db.execute("SELECT * FROM users WHERE id=?",(uid,)).fetchone()
-    first_complete=next((r["id"] for r in rows if json.loads(r["facts"])["completed"]),None)
-    for row in rows:
-        status,reason=assess(row,user,rule(db,row["version"]))
+    first_complete=next((row["id"] for row,facts in rows if facts["completed"]),None)
+    rules={}
+    for row,facts in rows:
+        version=row["version"]
+        if version not in rules:
+            rules[version]=rule(db,version)
+        status,reason=assess(row,user,rules[version],facts)
         if row["decision"]=="valid":
             status,reason="eligible","人工复核通过"
         elif row["decision"]=="invalid":
@@ -166,11 +174,16 @@ def reconcile(db,uid,day):
 def background():
     while True:
         try:
-            with connect() as db:
-                db.execute("BEGIN IMMEDIATE")
-                pending=db.execute("SELECT DISTINCT uid,day FROM records WHERE status='pending' AND reason<>? LIMIT 100",(MISSING_CADENCE,)).fetchall()
+            with closing(connect()) as db:
+                pending=db.execute("""SELECT uid,day FROM records
+                                      WHERE status='pending' AND reason<>?
+                                      GROUP BY uid,day ORDER BY MIN(rowid) LIMIT 100""",
+                                   (MISSING_CADENCE,)).fetchall()
                 for row in pending:
-                    reconcile(db,row["uid"],row["day"])
+                    # Release the write reservation between student/day groups.
+                    with db:
+                        db.execute("BEGIN IMMEDIATE")
+                        reconcile(db,row["uid"],row["day"])
         except sqlite3.Error as e:
             print(f"计分队列暂不可用: {e}",flush=True)
         time.sleep(.35)
@@ -193,7 +206,7 @@ def record_view(row,detail=False):
     return r
 def coordinates(p):
     return isinstance(p,list) and len(p)>=2 and all(type(x) in (float,int) and math.isfinite(x) for x in p[:2]) and abs(p[0])<=90 and abs(p[1])<=180
-def intake(db,u,b):
+def intake(db,u,b,timing=None):
     rid=b["id"]
     need(isinstance(rid,str) and 1<=len(rid)<=80,"记录编号无效")
     points=b["points"]
@@ -207,17 +220,7 @@ def intake(db,u,b):
     need(cadence is None or type(cadence) in (int,float) and math.isfinite(cadence),"步频无效")
     version=b["version"]
     need(type(version) is int,"规则版本无效")
-    cfg=rule(db,version)
     data={k:b.get(k) for k in ("points","zone","mode","paused","completed","cadence")}
-    assignment=db.execute("SELECT * FROM run_routes WHERE uid=? AND id=?",(u["id"],rid)).fetchone()
-    if assignment:
-        need((assignment["zone"],assignment["version"])==(b["zone"],version),"跑区或规则与开跑时分配不一致",409)
-        data["assignedPoints"]=json.loads(assignment["points"])
-    else:
-        # Existing records may still be retried with their original payload.
-        existing=db.execute("SELECT 1 FROM records WHERE uid=? AND id=?",(u["id"],rid)).fetchone()
-        need(existing or (os.getenv("CAMPUS_DEMO","1")=="1" and not cfg.get("pointPools")),
-             "请先获取本次跑步点位",409)
     if b.get("gpsCapture") is True:
         data["gpsCapture"]=True
     pause_breaks=b.get("pauseBreaks",[])
@@ -225,27 +228,41 @@ def intake(db,u,b):
     if pause_breaks and data["paused"]:
         data["pauseBreaks"]=pause_breaks
     breaks=set(data.get("pauseBreaks",[]))
-    facts=dumps(data)
+    dist=sum(meters(a,z) for i,(a,z) in enumerate(zip(points,points[1:]))
+             if i+1 not in breaks and (not data.get("gpsCapture") or (times[i+1]-times[i]).total_seconds()<=30))
+    if timing is not None:
+        timing["lock_start"]=time.perf_counter()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+    finally:
+        if timing is not None:
+            timing["lock_end"]=time.perf_counter()
+    cfg=rule(db,version)
+    assignment=db.execute("SELECT * FROM run_routes WHERE uid=? AND id=?",(u["id"],rid)).fetchone()
     row=db.execute("SELECT * FROM records WHERE uid=? AND id=?",(u["id"],rid)).fetchone()
+    if assignment:
+        need((assignment["zone"],assignment["version"])==(b["zone"],version),"跑区或规则与开跑时分配不一致",409)
+        data["assignedPoints"]=json.loads(assignment["points"])
+    else:
+        # Existing records may still be retried with their original payload.
+        need(row or (os.getenv("CAMPUS_DEMO","1")=="1" and not cfg.get("pointPools")),
+             "请先获取本次跑步点位",409)
     if row:
         old=json.loads(row["facts"])
         same_base=dict(old,cadence=None)==dict(data,cadence=None)
         cadence_match=old.get("cadence")==cadence
         supplement=(same_base and old.get("cadence") is None and cadence is not None
-                    and row["status"]=="pending" and row["reason"]==MISSING_CADENCE)
+                    and row["status"]=="pending" and row["reason"] in (AWAITING_SCORE,MISSING_CADENCE))
         need(row["version"]==version and same_base and (cadence_match or supplement),
              "同一记录编号的内容发生变化",409)
         if supplement:
-            db.execute("UPDATE records SET facts=? WHERE uid=? AND id=?",(facts,u["id"],rid))
-            reconcile(db,u["id"],row["day"])
+            db.execute("UPDATE records SET facts=?,reason=?,revision=revision+1 WHERE uid=? AND id=?",
+                       (dumps(data),AWAITING_SCORE,u["id"],rid))
             row=db.execute("SELECT * FROM records WHERE uid=? AND id=?",(u["id"],rid)).fetchone()
         return record_view(row)
-    dist=sum(meters(a,z) for i,(a,z) in enumerate(zip(points,points[1:]))
-             if i+1 not in breaks and (not data.get("gpsCapture") or (times[i+1]-times[i]).total_seconds()<=30))
     db.execute("""INSERT INTO records(uid,id,facts,version,day,ended,distance,duration,status,reason)
-                VALUES(?,?,?,?,?,?,?,?,?,?)""",(u["id"],rid,facts,version,str(times[-1].date()),times[-1].isoformat(),
-                dist,(times[-1]-times[0]).total_seconds(),"pending","已接收，待认定"))
-    reconcile(db,u["id"],str(times[-1].date()))
+                VALUES(?,?,?,?,?,?,?,?,?,?)""",(u["id"],rid,dumps(data),version,str(times[-1].date()),times[-1].isoformat(),
+                dist,(times[-1]-times[0]).total_seconds(),"pending",AWAITING_SCORE))
     return record_view(db.execute("SELECT * FROM records WHERE uid=? AND id=?",(u["id"],rid)).fetchone())
 def normalize_schedule_line(line):
     line=line.replace("礼拜","星期").replace("傍晚","晚上")
@@ -289,21 +306,36 @@ def read_schedule_photo(encoded):
         raise Problem(422,"无法识别这张图片，请换一张清晰、正向的课表截图")
     need(rows,"没有读到文字，请检查图片清晰度")
     headers=[r for r in rows if re.fullmatch(r"(?:星期|周)[一二三四五六日天]",r["text"].strip())]
-    grid=[]
-    for stamp in rows:
-        if not re.search(r"\d{1,2}[:：]\d{2}\s*[-–—~～至]\s*\d{1,2}[:：]\d{2}",stamp["text"]):
-            continue
-        if len(headers)<3 or stamp["x"]>=min(h["x"] for h in headers):
-            continue
-        for cell in rows:
-            if cell["x"]<=stamp["x"] or abs(cell["y"]-stamp["y"])>.025 or cell in headers:
-                continue
-            header=min(headers,key=lambda h:abs(h["x"]-cell["x"]))
-            if abs(header["x"]-cell["x"])<.07:
-                grid.append(f'{header["text"]} {stamp["text"]} 有课')
-    inline=[r["text"] for r in rows if re.search(r"(?:周|星期)[一二三四五六日天]|\d{4}-\d{2}-\d{2}",r["text"]) and len(re.findall(r"\d{1,2}[:：]\d{2}",normalize_schedule_line(r["text"])))==2]
-    return {"schedule":"\n".join(dict.fromkeys(grid+inline)),
+    inline=[r["text"] for r in rows if re.search(r"(?:周|星期)[一二三四五六日天]|\d{4}-\d{2}-\d{2}",r["text"])
+            and len(re.findall(r"\d{1,2}[:：]\d{2}",normalize_schedule_line(r["text"])))==2]
+    grid,approximate=[],set()
+    if len(headers)>=3:
+        headers.sort(key=lambda row:row["x"])
+        aligned=[h for h in headers if abs(h["y"]-headers[0]["y"])<.06]
+        if len(aligned)>=3:
+            headers=aligned
+            spacing=min((z["x"]-a["x"] for a,z in zip(headers,headers[1:]) if z["x"]>a["x"]),default=.08)
+            column_start=headers[0]["x"]-spacing*.5
+            clock_pattern=r"\d{1,2}[:：]\d{2}\s*[-–—~～至]\s*\d{1,2}[:：]\d{2}"
+            stamps=[r for r in rows if r["x"]<column_start and re.search(clock_pattern,r["text"])]
+            periods=[r for r in rows if r["x"]<column_start and
+                     re.fullmatch(r"(?:第\s*)?\d{1,2}(?:\s*[-–—~～至]\s*\d{1,2})?\s*节?",r["text"].strip())]
+            if stamps or periods:
+                for cell in rows:
+                    if cell["x"]<column_start or cell["y"]>=headers[0]["y"]-.018 or not re.search(r"[A-Za-z\u4e00-\u9fff]",cell["text"]):
+                        continue
+                    header=min(headers,key=lambda h:abs(h["x"]-cell["x"]))
+                    if abs(header["x"]-cell["x"])>spacing*.55:
+                        continue
+                    stamp=min(stamps,key=lambda r:abs(r["y"]-cell["y"]),default=None)
+                    if stamp and abs(stamp["y"]-cell["y"])<=.035:
+                        grid.append(f'{header["text"]} {re.search(clock_pattern,stamp["text"])[0]} 有课')
+                    elif any(abs(period["y"]-cell["y"])<=.045 for period in periods):
+                        approximate.add(header["text"].strip())
+    schedule=grid+inline+[f"{weekday} 全天有课" for weekday in sorted(approximate)]
+    return {"schedule":"\n".join(dict.fromkeys(schedule)),"approximate":bool(approximate),
             "recognized":"\n".join(r["text"] for r in rows)[:3000]}
+
 
 def schedule_slots(text,cfg,clock,reasons=None):
     need(isinstance(text,str) and 0<len(text)<=3000,"请输入日程")
@@ -467,6 +499,170 @@ def draft(db,u,b):
     snapshot=dumps({"items":items,"reasons":reasons,"target":rule(db)["version"],"progress":progress_stamp(db,u["id"])})
     db.execute("INSERT INTO drafts VALUES(?,?,?,?,NULL,?)",(key,u["id"],version,snapshot,int(time.time())+900))
     return {"id":key,"status":"draft","items":items,"previous":old,"version":version,"remaining":remaining,"note":note,"reasons":reasons,"adjustment":adjustment}
+def assistant_prompt(message, options=(), resume=False):
+    return {"status":"clarify","message":message,"options":list(options),"resume":resume}
+
+
+def assistant_draft(db,u,b):
+    text=b.get("message","")
+    image=b.get("image")
+    need(isinstance(text,str) and len(text)<=3000 and (text.strip() or image),"说一句日程，或发一张课表。")
+    clock=now()
+    parsed=parse_message(text,clock)
+    note=""
+    if image:
+        ocr=read_schedule_photo(image)
+        if not ocr["schedule"]:
+            return assistant_prompt("我没能读出哪天有课。能换一张带星期列的截图吗？")
+        scanned=parse_message(ocr["schedule"],clock)
+        parsed["entries"].extend(scanned["entries"])
+        note=("有些课只标了节次，我先避开对应日期。 " if ocr["approximate"] else "已按识别到的课程避开冲突。 ")
+    # Common messages work locally. More complicated sentences can use the configured model.
+    if parsed["unknown"] and not image and not parsed["change"]:
+        understood=interpret_schedule(text)
+        if understood["status"]=="model":
+            parsed["entries"].extend(parse_message(understood["schedule"],clock)["entries"])
+            parsed["unknown"]=[]
+    if not (parsed["entries"] or parsed["moves"] or parsed["count"] or parsed["preference"] or parsed["change"]):
+        return assistant_prompt("这周哪几天方便？说‘周五晚上’或‘周末都行’就可以。",
+                                ["周五晚上","周末都行"])
+    forecast={} if os.getenv("CAMPUS_DEMO","1")=="1" else campus_forecast()["hours"]
+    db.execute("BEGIN IMMEDIATE")
+    cfg=rule(db)
+    need(not db.execute("SELECT 1 FROM sanctions WHERE uid=?",(u["id"],)).fetchone(),
+         "本学期认定已清零，无法生成计划",409)
+    current=db.execute("SELECT * FROM plans WHERE uid=?",(u["id"],)).fetchone()
+    version=current["version"] if current else 0
+    base=json.loads(current["items"]) if current else {}
+    if isinstance(base,list):
+        base={"items":base}
+    if b.get("draft"):
+        row=db.execute("SELECT * FROM drafts WHERE id=? AND uid=?",(b["draft"],u["id"])).fetchone()
+        need(row and not row["outcome"] and row["version"]==version and row["expires"]>time.time(),
+             "这个草稿已失效，请再发一次日程。",409)
+        base=json.loads(row["items"])
+    previous=base.get("items",[])
+    previous_reasons=base.get("reasons",{})
+    context=base.get("assistant",{})
+    previous_entries=context.get("entries",[])
+    entries=sorted({tuple(entry) for entry in [*previous_entries,*parsed["entries"]]
+                  if entry[0]>=clock.date().isoformat()})
+    used=set(progress_stamp(db,u["id"]))
+    remaining=max(0,progress(db,u)["target"]-len(used))
+    if not remaining:
+        return {"status":"unreachable","reason":"本学期目标已完成。"}
+    today=clock.date()
+    start_term=datetime.fromisoformat(cfg["start"]).date()
+    end_term=datetime.fromisoformat(cfg["end"]).date()
+    preference=parsed["preference"] or context.get("preference")
+    spacing=parsed["spacing"] or context.get("spacing",False)
+    old={slot[:10]:slot for slot in previous if timestamp(slot)>clock and slot[:10] not in used}
+    overlap=lambda start,end: bool(window(start) and window(start)==window(end))
+
+    def best(day, restrictions=()):
+        if day.isoformat() in used or not start_term<=day<=end_term:
+            return None
+        daily=[entry for entry in entries if entry[0]==day.isoformat()]
+        available=candidate_slots(day,clock,daily,forecast,overlap,preference)
+        return min((candidate for candidate in available if not restrictions or any(
+            start<=candidate[1].hour*60+candidate[1].minute and
+            candidate[1].hour*60+candidate[1].minute+50<=end for start,end in restrictions)),default=None)
+
+    blocked=set()
+    for day,start,end,kind in parsed["entries"]:
+        if kind!="busy":
+            continue
+        if day in old:
+            stamp=timestamp(old[day])
+            minute=stamp.hour*60+stamp.minute
+            if minute<end and minute+50>start:
+                blocked.add(day)
+        elif start==0 and end==1440 and day==today.isoformat():
+            blocked.add(day)
+    selected={}
+    adjustment=bool(previous and (parsed["change"] or blocked or parsed["moves"]))
+    if adjustment:
+        destinations={day for day,_,_ in parsed["moves"]}
+        selected={day:(slot,previous_reasons.get(slot,"保留原安排。")) for day,slot in old.items() if day not in blocked}
+        if destinations and not blocked:
+            source=b.get("source")
+            choices=[day for day in sorted(old) if day not in destinations]
+            source_days=({entry[0] for entry in parse_message(source,clock)["entries"]}
+                         if isinstance(source,str) and 0<len(source)<=80 else set())
+            matched=[day for day in choices if day in source_days]
+            if len(matched)==1:
+                blocked.add(matched[0])
+            else:
+                if len(choices)>1:
+                    return assistant_prompt("你想把哪天的跑步挪过去？",choices,resume=True)
+                blocked.update(choices)
+        if parsed["change"] and not (blocked or destinations or parsed["entries"]):
+            if preference:
+                destinations=set(old)
+                blocked.update(old)
+            else:
+                return assistant_prompt("想改哪天？比如‘周五不行，换周六’。")
+        for day in blocked:
+            selected.pop(day,None)
+        explicit={entry[0] for entry in parsed["entries"] if entry[3] in ("free","suggest")}
+        for day in sorted(destinations | explicit):
+            restrictions=[(start,end) for when,start,end in parsed["moves"] if when==day]
+            candidate=best(date.fromisoformat(day),restrictions)
+            if not candidate:
+                if day in destinations:
+                    return assistant_prompt("这天找不到合适的 50 分钟。可以说‘周五不行，改到周日’。")
+                continue
+            if day in selected and day in destinations and blocked and day not in blocked:
+                return assistant_prompt("那天已经安排了一次跑步。你想换到哪天？")
+            _,stamp,reason=candidate
+            selected[day]=(stamp.isoformat(),reason)
+        if blocked and not (destinations or explicit):
+            # A missing destination is only necessary when the user gave no alternative.
+            note+="已移除冲突的安排，其他时间保持原样。 "
+    else:
+        monday=today-timedelta(days=today.weekday())+timedelta(weeks=parsed["week"])
+        mentioned={entry[0] for entry in entries if entry[3] in ("free","suggest")}
+        start=max(today,monday)
+        end=monday+timedelta(days=6)
+        if mentioned and not parsed["count"]:
+            end=max(end,max(date.fromisoformat(day) for day in mentioned))
+        days=[start+timedelta(days=i) for i in range(max(0,min((min(end,end_term)-start).days+1,28)))]
+        options={}
+        for day in days:
+            candidate=best(day)
+            if candidate:
+                options[day.isoformat()]=candidate
+        count=min(remaining,parsed["count"] or context.get("count") or
+                  (len(mentioned) if mentioned else max(1,3-sum(monday.isoformat()<=day<=end.isoformat() for day in used))))
+        for _ in range(count):
+            if not options:
+                break
+            def priority(day):
+                adjacent=any(abs((date.fromisoformat(day)-date.fromisoformat(other)).days)<=1 for other in selected)
+                return (day not in mentioned,spacing and adjacent,*options[day][0])
+            day=min(options,key=priority)
+            _,stamp,reason=options.pop(day)
+            selected[day]=(stamp.isoformat(),reason)
+        if len(selected)<count:
+            note+=f"这次找到 {len(selected)} 次可排，另外 {count-len(selected)} 次还待安排。 "
+    if not selected and not adjustment:
+        return assistant_prompt("这些日程里暂时找不到 50 分钟的可用时间。还有哪天方便？")
+    if parsed["unknown"]:
+        note+="有一部分日程没看准，保存前请核对。 "
+    if any("请确认" in reason for _,reason in selected.values()):
+        note+="未明确空闲的时间列为建议，请核对后保存。"
+    retained={slot:previous_reasons.get(slot,"已完成。") for slot in previous if slot[:10] in used}
+    reasons={**retained,**{slot:reason for slot,reason in selected.values()}}
+    items=sorted(reasons)
+    key=secrets.token_urlsafe(18)
+    snapshot={"items":items,"reasons":reasons,"target":cfg["version"],"progress":progress_stamp(db,u["id"]),
+              "assistant":{"entries":entries,"preference":preference,"spacing":spacing,
+                           "count":parsed["count"] or context.get("count")}}
+    db.execute("INSERT INTO drafts VALUES(?,?,?,?,NULL,?)",(key,u["id"],version,dumps(snapshot),int(time.time())+900))
+    return {"id":key,"status":"draft","items":items,"previous":previous,"reasons":reasons,
+            "adjustment":adjustment,"note":note.strip()}
+
+
 def progress_stamp(db,uid):
     return [r[0] for r in db.execute("SELECT day FROM records WHERE uid=? AND status='counted' ORDER BY day",(uid,))]
 
@@ -483,9 +679,11 @@ def confirm(db,u,b):
     need(snapshot["target"]==rule(db)["version"] and snapshot["progress"]==progress_stamp(db,u["id"]),
          "跑步进度或规则已更新，请重新生成草稿",409)
     saved={"items":snapshot["items"],"reasons":snapshot.get("reasons",{})}
+    if "assistant" in snapshot:
+        saved["assistant"]=snapshot["assistant"]
     db.execute("INSERT INTO plans VALUES(?,?,?) ON CONFLICT(uid) DO UPDATE SET version=excluded.version,items=excluded.items",
                (u["id"],version+1,dumps(saved)))
-    result={"version":version+1,**saved}
+    result={"version":version+1,"items":saved["items"],"reasons":saved["reasons"]}
     db.execute("UPDATE drafts SET outcome=? WHERE id=?",(dumps(result),row["id"]))
     return result
 
@@ -573,7 +771,26 @@ def interpret_schedule(text):
     except (OSError,ValueError,TypeError,KeyError,IndexError,AttributeError):
         return {"status":"fallback"}
 
-def route(db,method,path,q,b,token):
+def route(db,method,path,q,b,token,timing=None):
+    if method=="POST" and path=="/api/register":
+        uid,name,grade,sex,pw=(b.get(k) for k in ("id","name","grade","sex","password"))
+        need(isinstance(uid,str) and re.fullmatch(r"[0-9]{8}",uid.strip()),"请输入 8 位学号")
+        uid=uid.strip()
+        need(isinstance(name,str) and 1<=len(name.strip())<=40,"请输入姓名")
+        need(isinstance(grade,str) and grade in RULE["targets"],"请选择有效的入学年份")
+        need(sex in ("male","female"),"请选择计分组别")
+        need(isinstance(pw,str) and 8<=len(pw)<=128,"密码须为 8 至 128 个字符")
+        salt=secrets.token_hex(16)
+        digest=password(salt,pw)
+        db.execute("BEGIN IMMEDIATE")
+        created=db.execute("""
+            INSERT INTO users(id,name,role,grade,sex,salt,password,course)
+            VALUES(?,?,'student',?,?,?,?,NULL) ON CONFLICT(id) DO NOTHING
+        """,(uid,name.strip(),grade,sex,salt,digest))
+        need(created.rowcount==1,"该学号已注册，请直接登录",409)
+        session=secrets.token_urlsafe(32)
+        db.execute("INSERT INTO sessions VALUES(?,?,?)",(session,uid,int(time.time())+43200))
+        return {"token":session,"role":"student"}
     if method=="POST" and path=="/api/login":
         uid,pw=b["id"],b["password"]
         need(isinstance(uid,str) and isinstance(pw,str) and len(pw)<=128,"账号或密码不正确",401)
@@ -691,7 +908,10 @@ def route(db,method,path,q,b,token):
             return progress(db,u)
         if path=="/api/records":
             offset=max(0,int(q.get("page",[1])[0])-1)*20
-            return [record_view(r) for r in db.execute("SELECT * FROM records WHERE uid=? ORDER BY ended DESC,id LIMIT 20 OFFSET ?",(u["id"],offset))]
+            rows=db.execute("""SELECT uid,id,version,day,ended,distance,duration,status,reason,revision,decision
+                               FROM records WHERE uid=? ORDER BY ended DESC,id LIMIT 20 OFFSET ?""",
+                            (u["id"],offset))
+            return [dict(row) for row in rows]
         if path.startswith("/api/records/"):
             row=db.execute("SELECT * FROM records WHERE uid=? AND id=?",(u["id"],unquote(path[13:]))).fetchone()
             need(row,"记录不存在",404)
@@ -727,7 +947,9 @@ def route(db,method,path,q,b,token):
             db.execute("INSERT INTO run_routes VALUES(?,?,?,?,?)",(u["id"],rid,zone,cfg["version"],dumps(points)))
             return {"version":cfg["version"],"radius":cfg["radius"],"points":points,"limits":run_limits(cfg,zone,u["sex"])}
         if path=="/api/records":
-            return intake(db,u,b)
+            return intake(db,u,b,timing)
+        if path=="/api/plan/assistant":
+            return assistant_draft(db,u,b)
         if path=="/api/plan/ocr":
             return read_schedule_photo(b["image"])
         if path=="/api/plan/interpret":
@@ -758,7 +980,10 @@ class Handler(SimpleHTTPRequestHandler):
     def do_POST(self):
         self.dispatch("POST")
     def dispatch(self,method):
+        started=time.perf_counter()
         url=urlsplit(self.path)
+        record_request=url.path=="/api/records" or url.path.startswith("/api/records/")
+        timing={} if record_request else None
         try:
             b={}
             if method=="POST":
@@ -766,14 +991,16 @@ class Handler(SimpleHTTPRequestHandler):
                 need(0<size<=256000,"请求正文大小超限",413)
                 b=json.loads(self.rfile.read(size))
                 need(isinstance(b,dict),"请求正文无效")
+            if timing is not None:
+                timing["body_end"]=time.perf_counter()
             token=self.headers.get("Authorization","").removeprefix("Bearer ")
-            # Password verification runs outside a write reservation.
-            with connect() as db:
-                if method=="POST" and url.path not in ("/api/login","/api/plan/ocr","/api/plan/interpret"):
+            with closing(connect()) as db, db:
+                # Registration/login and record intake acquire their own write reservation.
+                if method=="POST" and url.path not in ("/api/login","/api/register","/api/records","/api/plan/ocr","/api/plan/interpret","/api/plan/assistant"):
                     db.execute("BEGIN IMMEDIATE")
                 elif method=="GET":
                     db.execute("BEGIN")
-                value=route(db,method,url.path,parse_qs(url.query),b,token)
+                value=route(db,method,url.path,parse_qs(url.query),b,token,timing)
             status=200
         except Problem as e:
             status,value=e.status,{"error":e.message}
@@ -787,6 +1014,18 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Content-Type","application/json; charset=utf-8")
         self.send_header("Cache-Control","no-store")
         self.send_header("Content-Length",str(len(payload)))
+        if timing is not None:
+            ready=time.perf_counter()
+            spans={"app":ready-started}
+            if "body_end" in timing:
+                spans["body"]=timing["body_end"]-started
+                if "lock_start" in timing:
+                    spans["prepare"]=timing["lock_start"]-timing["body_end"]
+                    spans["db_wait"]=timing["lock_end"]-timing["lock_start"]
+                    spans["persist"]=ready-timing["lock_end"]
+                elif method=="GET":
+                    spans["read"]=ready-timing["body_end"]
+            self.send_header("Server-Timing",", ".join(f"{name};dur={value*1000:.3f}" for name,value in spans.items()))
         self.end_headers()
         self.wfile.write(payload)
     def log_message(self,*args):

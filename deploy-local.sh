@@ -17,7 +17,8 @@ from pathlib import Path
 source=Path.cwd()
 dest=Path.home()/"Library/Application Support/CampusRun"
 (dest/"data").mkdir(parents=True,exist_ok=True)
-shutil.copy2(source/"server.py",dest)
+for name in ("server.py","plan_assistant.py"):
+    shutil.copy2(source/name,dest)
 shutil.copytree(source/"static",dest/"static",dirs_exist_ok=True)
 agent=Path.home()/"Library/LaunchAgents/cn.edu.campusrunning.local.plist"
 agent.parent.mkdir(parents=True,exist_ok=True)

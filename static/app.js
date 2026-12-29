@@ -1,14 +1,15 @@
 'use strict';
 const host=document.querySelector('#app');
 const out=document.querySelector('#notice');
-let token=sessionStorage.getItem('campus-token'), me, view='home', draft, rule, run, timer, historyPage=1, noticeTimer;
+const authStorage=window.CampusAndroid?localStorage:sessionStorage;
+let token=authStorage.getItem('campus-token')||sessionStorage.getItem('campus-token'), me, view='home', draft, rule, run, timer, historyPage=1, noticeTimer;
 const statuses={pending:'待认定',waiting:'待认定',counted:'已计入',rejected:'未计入'};
 const dateTime=s=>new Date(s).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'numeric',day:'numeric',weekday:'short',hour:'2-digit',minute:'2-digit',hour12:false});
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const km=m=>(m/1000).toFixed(2);
 const duration=s=>[Math.floor(s/60),Math.floor(s%60)].map(v=>String(v).padStart(2,'0')).join(':');
 function newId(){return Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('')}
-const cacheKey=()=> 'campus-pending-'+me.id;
+const runCacheKey=owner=>'campus-pending-'+owner;
 function notify(s){out.textContent=s;clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>out.textContent='',4200)}
 function confirmAction(title,message,label){
  if(document.querySelector('#action-confirm'))return Promise.resolve(false);
@@ -28,16 +29,30 @@ function confirmAction(title,message,label){
   dialog.showModal();
  });
 }
+let cachedHome=false;
+const offlineReads=new Set(['/me','/progress','/rules']);
+function offlineCacheKey(session,path){
+ return 'campus-cache-'+session+path;
+}
 async function api(path,data,session=token){
  const headers=session?{Authorization:'Bearer '+session}:{};
  if(data!==undefined)headers['Content-Type']='application/json';
  const controller=new AbortController();
- const timeout=setTimeout(()=>controller.abort(),path==='/plan/ocr'?25000:12000);
+ const timeout=setTimeout(()=>controller.abort(),['/plan/ocr','/plan/assistant'].includes(path)?30000:12000);
  let r,payload;
  try {
   r=await fetch('/api'+path,{method:data===undefined?'GET':'POST',headers,body:data===undefined?undefined:JSON.stringify(data),signal:controller.signal});
   payload=await r.json();
+  if(r.ok&&session===token&&session&&data===undefined&&offlineReads.has(path)){
+   try {localStorage.setItem(offlineCacheKey(session,path),JSON.stringify(payload));}catch{}
+  }
  } catch(error){
+  if(session===token&&session&&data===undefined&&offlineReads.has(path)){
+   try {
+    const saved=localStorage.getItem(offlineCacheKey(session,path));
+    if(saved){cachedHome=true;return JSON.parse(saved);}
+   }catch{}
+  }
   if(error.name==='AbortError')throw new Error(path==='/records'?'提交超时，记录仍在本机，可重试。':'服务响应超时，请重试。');
   throw error;
  } finally {clearTimeout(timeout);}
@@ -51,28 +66,85 @@ function renderHeader(title,sub='',nav=true){
 }
 function set(html,cls=''){if(cls!=='run-mode')clearInterval(runClock);destroyCampusMap();host.className=cls;host.innerHTML=html}
 function login(){
- set(renderHeader('校园跑','本机联调环境',false)+`<section><h2>登录</h2><form onsubmit="act(()=>loginForm(event))"><label>账号<input name="id" autocomplete="username" required></label><label>密码<input name="password" type="password" autocomplete="current-password" required></label><button class="primary">登录</button></form></section><p class="muted">本机演示账号</p><div class="row"><button onclick="fillLogin('student')">学生</button><button onclick="fillLogin('admin')">管理员</button></div>`);
+ set(renderHeader('校园跑','',false)+`<section><h2>登录</h2>
+  <form onsubmit="act(()=>accountForm(event, false))">
+   <label>学号或账号<input name="id" autocomplete="username" autocapitalize="none" required></label>
+   <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
+   <button class="primary">登录</button>
+   <button class="quiet" type="button" onclick="register()">注册学生账号</button>
+  </form>
+ </section>`);
 }
-function fillLogin(id){const f=host.querySelector('form');f.elements.namedItem('id').value=id;f.elements.namedItem('password').value=id==='admin'?'ManageDemo2026':'RunDemo2026'}
-async function loginForm(e){e.preventDefault();const b=Object.fromEntries(new FormData(e.target));const r=await api('/login',b);token=r.token;sessionStorage.setItem('campus-token',token);await start()}
+function register(){
+ set(renderHeader('学生注册','',false)+`<section><form onsubmit="act(()=>accountForm(event, true))">
+  <label>学号<input name="id" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" autocomplete="username" placeholder="8 位学号" required></label>
+  <label>姓名<input name="name" autocomplete="name" maxlength="40" required></label>
+  <label>入学年份<select name="grade" required><option value="">请选择</option><option>2024</option><option>2025</option><option>2026</option></select></label>
+  <label>计分组别<select name="sex" required><option value="">请选择</option><option value="male">男生组</option><option value="female">女生组</option></select></label>
+  <label>密码<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" placeholder="至少 8 个字符" required></label>
+  <label>确认密码<input name="confirmation" type="password" autocomplete="new-password" required></label>
+  <button class="primary">注册并登录</button>
+  <button class="quiet" type="button" onclick="login()">返回登录</button>
+ </form></section>`);
+}
+async function accountForm(event, registering){
+ event.preventDefault();
+ const form=event.target;
+ const button=form.querySelector('.primary');
+ if(button.disabled)return;
+ const {confirmation,...fields}=Object.fromEntries(new FormData(form));
+ if(registering&&fields.password!==confirmation)throw new Error('两次输入的密码不一致');
+ fields.id=fields.id.trim();
+ button.disabled=true;
+ try {
+  const result=await api(registering?'/register':'/login',fields);
+  token=result.token;
+  authStorage.setItem('campus-token',token);
+  await start();
+ } finally {
+  button.disabled=false;
+ }
+}
 function signout(){
  const endingSession=token;
  finishLocationQuery('');
+ const active=run||localRun();
+ if(active?.gps&&nativeCapture()&&me){
+  window.CampusAndroid.stopCapture(me.id,active.payload.id);
+  if(run)syncNativeCapture(false);
+ }
  stopPosition();
  clearInterval(timer);
  if(run&&me)saveRun(run);
  run=null;
  draft=null;
- scheduleText='';
+ resetPlanConversation();
  historyPage=1;
  token=null;
  me=null;
- sessionStorage.removeItem('campus-token');
+ authStorage.removeItem('campus-token');sessionStorage.removeItem('campus-token');
+ if(endingSession)for(const path of offlineReads)localStorage.removeItem(offlineCacheKey(endingSession,path));
  login();
  if(endingSession)void api('/logout',{},endingSession).catch(()=>{});
 }
-async function act(fn){try{await fn()}catch(e){if(e.status===401&&token){token=null;me=null;sessionStorage.removeItem('campus-token');login()}notify(e.message==='Failed to fetch'?'服务暂时无法连接，待提交记录仍保存在此设备。':e.message)}}
-async function start(){if(!token)return login();me=await api('/me');await render(me.role==='admin'?'admin':'home')}
+async function act(fn){try{await fn()}catch(e){if(e.status===401&&token){resetPlanConversation();token=null;me=null;authStorage.removeItem('campus-token');sessionStorage.removeItem('campus-token');login()}notify(e.message==='Failed to fetch'?'服务暂时无法连接，待提交记录仍保存在此设备。':e.message)}}
+async function start(){
+ cachedHome=false;
+ if(!token)return login();
+ try {
+  me=await api('/me');
+  const pending=localRun();
+  if(pending?.gps&&!pending.complete&&nativeCapture()&&
+     ['running','gps-off'].includes(nativeCaptureState(pending)))return recover();
+  await render(me.role==='admin'?'admin':'home');
+ }catch(error){
+  if(error.status===401)throw error;
+  if(!me)login();
+  else set(renderHeader('校园跑',me.name,false)+(me.role==='student'?pendingCard():'')+
+   '<section><p>后端暂时无法连接。</p><button onclick="act(start)">重新连接</button></section>');
+  notify('后端暂时无法连接。');
+ }
+}
 function go(p){finishLocationQuery('');act(()=>render(p))}
 async function render(p){
  view=p;
@@ -83,26 +155,58 @@ async function render(p){
  if(p==='plan')return plan();
 }
 async function bindCourse(){await api('/bind',{course:me.availableCourse});await start()}
+function runSnapshot(owner){
+ const key=runCacheKey(owner), android=window.CampusAndroid;
+ if(typeof android?.readRunDraft!=='function')return localStorage.getItem(key);
+ const snapshot=android.readRunDraft(owner);
+ if(typeof snapshot==='string')return snapshot==='null'?null:snapshot;
+ const legacy=localStorage.getItem(key);
+ if(legacy!==null)writeRunSnapshot(owner,legacy);
+ return legacy;
+}
+function writeRunSnapshot(owner,snapshot){
+ const key=runCacheKey(owner), android=window.CampusAndroid;
+ if(typeof android?.saveRunDraft!=='function'){
+  localStorage.setItem(key,snapshot);
+  return;
+ }
+ try {android.saveRunDraft(owner,snapshot);}
+ catch {throw new Error('暂时无法保存跑步记录，请检查手机存储空间后重试。');}
+ try {localStorage.removeItem(key);}catch{}
+}
+function removeRunSnapshot(owner,snapshot){
+ if(snapshot===null)return;
+ const android=window.CampusAndroid, key=runCacheKey(owner);
+ if(typeof android?.clearRunDraft==='function')android.clearRunDraft(owner,snapshot);
+ else if(localStorage.getItem(key)===snapshot)localStorage.removeItem(key);
+}
+function localRun(){
+ if(!me)return null;
+ const snapshot=runSnapshot(me.id);
+ try {return JSON.parse(snapshot);}catch{return null;}
+}
 function pendingCard(){
- const raw=localStorage.getItem(cacheKey());
- if(!raw)return '';
+ const snapshot=runSnapshot(me.id);
+ if(snapshot===null)return '';
  let item;
- try {item=JSON.parse(raw);} catch {}
+ try {item=JSON.parse(snapshot);}catch{}
  if(!item||!item.payload){
   return '<section class="warm"><p>这条本地记录无法读取。</p><button onclick="discard()">清除损坏记录</button></section>';
  }
- return `<section class="warm"><h2>${item.complete?'有一条待提交记录':'发现未结束的运动'}</h2><div class="row"><button onclick="act(recover)">${item.complete?'重试提交':item.gps?'结束中断记录':'继续回放'}</button><button class="quiet" onclick="discard()">清除</button></div></section>`;
+ const capturing=item.gps&&nativeCapture()&&['running','gps-off'].includes(nativeCaptureState(item));
+ return `<section class="warm"><h2>${item.complete?'有一条待提交记录':capturing?'跑步记录进行中':'发现未结束的运动'}</h2><div class="row"><button onclick="act(recover)">${item.complete?'重试提交':capturing?'返回跑步':item.gps?'查看中断记录':'继续回放'}</button><button class="quiet" onclick="discard()">清除</button></div></section>`;
 }
 async function home(){
  let p,config;
  try {[p,config]=await Promise.all([api('/progress'),api('/rules')]);}
  catch(error){
-  if(error.status===401||!localStorage.getItem(cacheKey()))throw error;
+  if(error.status===401||runSnapshot(me.id)===null)throw error;
   set(renderHeader('校园跑',me.name)+pendingCard()+'<p class="muted">服务暂时不可用。记录已保存在此设备。</p><button onclick="go(\'home\')">刷新</button>');
   return;
  }
  const week=Math.min(100,p.week/p.weekTarget*100);
  set(renderHeader('校园跑',me.name+'　'+me.course)+`
+ ${cachedHome?'<section class="warm"><p>当前离线，显示上次同步的进度。</p><button onclick="act(start)">重新连接</button></section>':''}
  ${pendingCard()}
  <div class="home-grid">
   <section class="start-panel">
@@ -183,7 +287,7 @@ function filterRunFix(state, lat, lon, time, accuracy, reset=false){
  return point;
 }
 async function beginRun(){
- if(localStorage.getItem(cacheKey()))throw new Error('请先处理已有记录');
+ if(runSnapshot(me.id)!==null)throw new Error('请先处理已有记录');
  rule=await api('/rules');
  const zone=document.querySelector('#zone').value;
  const id=newId();
@@ -194,15 +298,23 @@ async function beginRun(){
   assigned:!!assigned,limits:assigned?.limits||{distance:rule[zone+'_'+me.sex],minSeconds:0,maxSeconds:Infinity},config,radius:assigned?.radius||rule.radius,payload:{id,version:assigned?.version||rule.version,zone,mode:'score',cadence:155,paused:false,completed:true}};
  saveRun(run);play();
 }
-function saveRun(value){localStorage.setItem(cacheKey(),JSON.stringify(value))}
+function saveRun(value){writeRunSnapshot(me.id,JSON.stringify(value))}
 let runClock;
 function play(){
  clearInterval(timer);
  clearInterval(runClock);
+ if(run.restUntil&&Date.now()>=run.restUntil)return resumeRun();
  drawRun();
- runClock=setInterval(updateRunClock,1000);
+ runClock=setInterval(()=>{
+  if(run?.restUntil&&Date.now()>=run.restUntil){resumeRun();return;}
+  if(run?.gps&&nativeCapture())syncNativeCapture();
+  updateRunClock();
+ },1000);
  if(run.restUntil)return;
- if(run.gps){startPosition();return;}
+ if(run.gps){
+  if(run.index<1000&&!run.captureInterrupted)startPosition();
+  return;
+ }
  timer=setInterval(()=>{
   if(run.index<run.sim.length)run.index++;
   saveRun(run);drawRun();
@@ -228,7 +340,6 @@ function runSpeed(points){
 function updateRunClock(){
  const display=document.querySelector('#run-duration');
  if(!run||run.complete||!display){clearInterval(runClock);return;}
- if(run.restUntil&&Date.now()>=run.restUntil){resumeRun();return;}
  const points=run.sim.slice(0,run.index);
  display.textContent=duration(Math.floor(run.gps?elapsedRun()/1000:runMetrics(points).secs));
  const speed=runSpeed(points);
@@ -244,11 +355,15 @@ async function pauseRun(){
  const active=run;
  if(!active||!await confirmAction('暂停休息','可以休息最多 2 分钟。按当前规则，暂停过的记录不计分。','开始休息'))return;
  if(run!==active||run.complete)return;
+ if(run.gps&&nativeCapture()){
+  window.CampusAndroid.pauseCapture(me.id,run.payload.id,120000);
+  syncNativeCapture(false);
+ }
  if(run.gps)run.activeMs=elapsedRun();
  run.activeSince=null;
  run.payload.paused=true;
  run.restUntil=Date.now()+120000;
- stopPosition();
+ if(!run.gps||!nativeCapture())stopPosition();
  clearInterval(timer);
  saveRun(run);
  updateRunClock();
@@ -257,6 +372,7 @@ function resumeRun(){
  if(!run?.restUntil)return;
  run.restUntil=null;
  if(run.gps)run.breakOnNext=true;
+ if(run.gps&&nativeCapture())window.CampusAndroid.pauseCapture(me.id,run.payload.id,0);
  saveRun(run);
  play();
 }
@@ -276,7 +392,8 @@ function drawRun(){
    : `距离已达到 ${km(run.limits.distance)} 公里`;
  document.querySelector('#run-distance').textContent=km(meters);
  updateRunClock();
- document.querySelector('#run-checks').textContent=points.length===0?'正在等待精确定位…':`已到访 ${checked} / ${run.config.length} 个考勤点`;
+ document.querySelector('#run-checks').textContent=(points.length===0?'正在等待精确定位…':`已到访 ${checked} / ${run.config.length} 个考勤点`)
+  +(run.captureInterrupted?' · 采集已中断，已保留定位':run.gpsOff?' · GPS 已关闭':run.locationGap?' · 存在定位缺口':'');
  if(run.assigned) document.querySelector('#run-points').innerHTML=run.config.map((cp,i)=>
   `<li><i class="checkpoint-dot ${i===0?'required':'via'}" aria-hidden="true"></i>${i===0?'必经点':'途经点 '+i} · ${points.some(p=>distance(cp,p)<=run.radius)?'已到访':'未到访'}</li>`).join('');
  document.querySelector('#run-finish').disabled=run.gps?run.index<2:run.index<run.sim.length;
@@ -292,17 +409,33 @@ function runMetrics(points){
 async function exitRun(){
  if(run.index>=2){act(finishRun);return;}
  if(!await confirmAction('结束运动','尚未取得足够定位点。结束本次运动并返回首页？','结束运动'))return;
- stopPosition();clearInterval(timer);localStorage.removeItem(cacheKey());run=null;go('home');
+ if(run.gps&&nativeCapture())window.CampusAndroid.clearCapture(me.id,run.payload.id);
+ stopPosition();clearInterval(timer);removeRunSnapshot(me.id,runSnapshot(me.id));run=null;go('home');
 }
-async function discard(){const key=cacheKey();if(await confirmAction('清除本地记录','清除后将无法重试提交这条记录。','确认清除')){localStorage.removeItem(key);go('home')}}
+async function discard(){
+ const owner=me.id, snapshot=runSnapshot(owner), pending=localRun();
+ if(await confirmAction('清除本地记录','清除后将无法重试提交这条记录。','确认清除')){
+  if(me?.id!==owner||runSnapshot(owner)!==snapshot)return;
+  removeRunSnapshot(owner,snapshot);
+  if(pending?.gps&&nativeCapture())window.CampusAndroid.clearCapture(owner,pending.payload.id);
+  go('home');
+ }
+}
 function recover(){
- run=JSON.parse(localStorage.getItem(cacheKey()));
+ run=localRun();
+ if(!run)return;
  if(run.complete)return submitRun();
  if(!run.gps)return play();
+ if(nativeCapture()){
+  syncNativeCapture(false);
+  if(['running','gps-off'].includes(nativeCaptureState(run))||run.index>=1000)return play();
+ }
  if(run.index<2)return exitRun();
  return finishRun(true);
 }
 async function finishRun(interrupted=false){
+ if(run.gps&&nativeCapture())syncNativeCapture();
+ interrupted=interrupted||!!run.captureInterrupted||!!run.gpsOff;
  const points=run.sim.slice(0,run.index);
  if(points.length<2)return;
  const {meters,secs}=runMetrics(points);
@@ -322,28 +455,35 @@ async function finishRun(interrupted=false){
  const active=run;
  if(!await confirmAction('结束跑步',message,'结束并保存')){if(interrupted)run=null;return;}
  if(run!==active||run.complete)return;
+ if(run.gps&&nativeCapture()){
+  window.CampusAndroid.stopCapture(me.id,run.payload.id);
+  syncNativeCapture(false,true);
+ }
  const finalPoints=run.sim.slice(0,run.index);
  const finalMetrics=runMetrics(finalPoints);
- stopPosition();clearInterval(timer);run.complete=true;run.payload.points=finalPoints;
  const clearlyIncomplete=interrupted||(run.limits&&finalMetrics.meters<run.limits.distance);
- run.payload.completed=!clearlyIncomplete;
+ const payload={...run.payload,points:finalPoints,completed:!clearlyIncomplete};
  if(run.gps){
-  run.payload.gpsCapture=true;
-  if(run.breaks?.length)run.payload.pauseBreaks=run.breaks;
-  run.payload.cadence=run.steps>=0&&finalMetrics.secs>0?Math.round(run.steps/(finalMetrics.secs/60)):null;
+  payload.gpsCapture=true;
+  if(run.breaks?.length)payload.pauseBreaks=run.breaks;
+  payload.cadence=run.steps>=0&&finalMetrics.secs>0?Math.round(run.steps/(finalMetrics.secs/60)):null;
  }
- saveRun(run);return submitRun();
+ const completed={...run,complete:true,payload};
+ saveRun(completed);
+ run=completed;
+ stopPosition();clearInterval(timer);
+ if(run.gps&&nativeCapture())window.CampusAndroid.clearCapture(me.id,run.payload.id);
+ return submitRun();
 }
 async function submitRun(){
- const submitting=run, session=token, key=cacheKey();
+ const submitting=run, session=token, owner=me.id, snapshot=JSON.stringify(run);
  let r;
  try {r=await api('/records',submitting.payload,session);}
  catch(error){if(token===session){run=null;go('home');throw error;}return;}
- const pending=localStorage.getItem(key);
- if(pending===JSON.stringify(submitting))localStorage.removeItem(key);
+ removeRunSnapshot(owner,snapshot);
  if(token!==session||run!==submitting)return;
  run=null;
- set(renderHeader('跑步已提交','查看记录保存状态',false)+`<section class="receipt"><h2>${r.status==='pending'?'已接收，正在自动认定':statuses[r.status]}</h2><p>${esc(r.reason||"记录已保存，可在跑步历史查看结果。")}</p></section>
+ set(renderHeader('跑步已提交','查看记录保存状态',false)+`<section class="receipt"><h2>${r.status==='pending'?'已保存，待认定':statuses[r.status]}</h2><p>${esc(r.reason||"记录已保存，可在跑步历史查看结果。")}</p></section>
  <section class="row"><div><small>距离</small><div class="bold">${km(r.distance)} km</div></div><div><small>用时</small><div class="bold">${duration(r.duration)}</div></div></section>
  <div class="stack"><button class="primary" onclick="go('history')">查看跑步历史</button><button onclick="go('home')">返回首页</button></div>`);
 }
@@ -357,20 +497,48 @@ async function detail(id){
  set(renderHeader('跑步详情',dateTime(r.ended),false)+mapPanel()+`<section><h2>${statuses[r.status]}</h2><p>${esc(r.reason)}</p><small>规则版本 ${r.version} · 认定修订 ${r.revision}</small></section><button onclick="go('history')">返回历史</button>`);
  showCampusMap(r.facts.points,r.checkpoints,r.radius,false,r.facts.assignedPoints ? ['必经点','途经点 1','途经点 2'] : []);
 }
-let scheduleText='';
+let planMessages=[], planQuestion=null;
+function resetPlanConversation(){
+ draft=null;
+ planMessages=[];
+ planQuestion=null;
+}
 async function plan(){
+ const session=token;
  const [p,saved]=await Promise.all([api('/progress'),api('/plan')]);
+ if(session!==token||view!=='plan')return;
  set(renderHeader('智能计划','')+`<section><small>学期已计入 ${p.total} / ${p.target} 次 · 本周 ${p.week} / ${p.weekTarget} 次</small></section>
- <section class="schedule-composer"><h2>告诉我你的日程，我来帮你规划。</h2><form onsubmit="act(()=>generate(event))"><label class="schedule-input"><textarea name="schedule" aria-label="你的日程" maxlength="3000" placeholder="周三下午有课，周五晚上有空…">${esc(scheduleText)}</textarea></label>
+ <section class="schedule-composer"><h2>告诉我你的日程，我来帮你规划。</h2>
+ <div id="plan-messages" class="plan-messages" aria-label="计划对话"></div>
+ <div id="plan-reply" role="status"></div><div id="plan-choices" class="plan-choices"></div>
+ <form onsubmit="act(()=>generate(event))"><label class="schedule-input"><textarea name="schedule" aria-label="你的日程" maxlength="3000" placeholder="周三下午有课，周五晚上有空…"></textarea></label>
  <div class="schedule-actions"><label class="schedule-upload">上传课表<input type="file" aria-label="上传课表" accept="image/jpeg,image/png,image/webp" onchange="act(()=>readScheduleImage(this))"></label><button class="primary">发送</button></div>
- <details id="ocr-review" hidden><summary>查看图片识别原文</summary><pre id="ocr-text"></pre></details>
- </form><div id="plan-reply" role="status"></div>
+ </form></section>
+ <div id="plan-preview"></div>
  <details id="manual-plan"><summary>手动调整</summary><form onsubmit="act(()=>manualAdjustment(event))">
  <label>不能跑的日期<input name="blocked" type="date"></label><label>有空的日期<input name="day" type="date"></label>
  <label>空闲开始<input name="from" type="time"></label><label>空闲结束<input name="to" type="time"></label>
- <button>预览调整</button></form></details></section>
+ <button>预览调整</button></form></details>
  <section><h2>当前计划</h2>${saved.items.length?showSlots(saved.items,saved.reasons):'<p class="muted">还没有生效计划。</p>'}</section>`);
- if(saved.items.length)void hydrateRunWeather();
+ renderPlanConversation();
+ showPlanDraft();
+ if(saved.items.length&&!draft)void hydrateRunWeather();
+}
+function renderPlanConversation(){
+ document.querySelector('#plan-messages').innerHTML=planMessages.map(message=>
+  `<p class="plan-message ${message.user?'plan-message-user':''}">${esc(message.text)}</p>`).join('');
+ document.querySelector('#plan-choices').replaceChildren(...(planQuestion?.options||[]).map(value=>{
+  const button=document.createElement('button');
+  button.type='button';
+  button.className='quiet';
+  button.textContent=value;
+  button.onclick=()=>{
+   const form=document.querySelector('.schedule-composer form');
+   form.elements.schedule.value=value;
+   form.requestSubmit();
+  };
+  return button;
+ }));
 }
 function showSlots(items,reasons){
  if(!items.length)return '<p class="muted">暂无安排。</p>';
@@ -409,67 +577,75 @@ async function hydrateRunWeather(){
 }
 async function readScheduleImage(input){
  const file=input.files[0];
- if(!file)return;
- const form=input.form;
- const reply=document.querySelector('#plan-reply');
- reply.textContent='正在读取课表图片…';
- input.disabled=true;
- let bitmap;
- try{
-  bitmap=await createImageBitmap(file);
+ if(!file||input.form.dataset.busy)return;
+ await sendSchedule(input.form,input.form.elements.schedule.value.trim(),file);
+ input.value='';
+}
+async function encodeScheduleImage(file){
+ const bitmap=await createImageBitmap(file);
+ try {
   const canvas=document.createElement('canvas');
   const scale=Math.min(1,1800/Math.max(bitmap.width,bitmap.height));
   canvas.width=Math.max(1,Math.round(bitmap.width*scale));
   canvas.height=Math.max(1,Math.round(bitmap.height*scale));
   canvas.getContext('2d').drawImage(bitmap,0,0,canvas.width,canvas.height);
-  let image;
   for(const quality of [.86,.72,.58,.44]){
-   image=canvas.toDataURL('image/jpeg',quality).split(',')[1];
-   if(image.length<=230000)break;
+   const image=canvas.toDataURL('image/jpeg',quality).split(',')[1];
+   if(image.length<=230000)return image;
   }
-  if(image.length>230000)throw new Error('图片内容较多，请裁剪课表后重试。');
-  const result=await api('/plan/ocr',{image});
-  document.querySelector('#ocr-review').hidden=false;
-  document.querySelector('#ocr-text').textContent=result.recognized;
-  if(result.schedule){
-   const field=form.elements.schedule;
-   field.value=[field.value.trim(),result.schedule].filter(Boolean).join('\n');
-   scheduleText=field.value;
-   reply.textContent='已提取可配对的上课时间。先核对输入框里的日期和时间，再发送排期。';
+  throw new Error('图片内容较多，请裁剪课表后重试。');
+ } finally {bitmap.close();}
+}
+async function generate(event){
+ event.preventDefault();
+ const form=event.target;
+ const message=form.elements.schedule.value.trim();
+ if(message&&!form.dataset.busy)await sendSchedule(form,message);
+}
+async function sendSchedule(form,message,file){
+ const reply=document.querySelector('#plan-reply');
+ const session=token;
+ const request={message,draft:draft?.id};
+ if(!file&&planQuestion?.resume){
+  request.message=planQuestion.message;
+  request.source=message;
+ }
+ form.dataset.busy='true';
+ const buttons=[...form.querySelectorAll('button,input,textarea'),...document.querySelectorAll('#plan-choices button,#plan-preview button')];
+ buttons.forEach(button=>button.disabled=true);
+ reply.textContent=file?'正在读取课表…':'正在找合适的时间…';
+ try {
+  if(file)request.image=await encodeScheduleImage(file);
+  const result=await api('/plan/assistant',request,session);
+  if(session!==token||!form.isConnected)return;
+  form.elements.schedule.value='';
+  const sent=file?(message?'课表 · '+message:'上传了课表'):message;
+  planMessages=[...planMessages,{user:true,text:sent}].slice(-6);
+  planQuestion=null;
+  reply.textContent='';
+  if(result.status==='draft'){
+   draft=result;
+   form.elements.schedule.placeholder='想调整？比如：周五不行，换周六';
   }else{
-   reply.textContent='已读出图片文字，但未能配对星期和具体时刻。可展开查看原文，并补充节次作息或实际时间。';
+   planMessages=[...planMessages,{text:result.message||result.reason}].slice(-6);
+   if(result.status==='clarify')planQuestion={...result,message:request.message};
   }
+  renderPlanConversation();
+  if(result.status==='draft')showPlanDraft();
  }catch(error){
+  if(!form.isConnected)return;
+  if(error.status===401)throw error;
+  if(error.status===409&&draft){
+   draft=null;
+   planQuestion=null;
+   showPlanDraft();
+   renderPlanConversation();
+  }
   reply.textContent=error.message;
  }finally{
-  bitmap?.close();
-  input.disabled=false;
-  input.value='';
+  delete form.dataset.busy;
+  buttons.forEach(button=>button.disabled=false);
  }
-}
-async function generate(e){
- e.preventDefault();
- scheduleText=String(new FormData(e.target).get('schedule')).trim();
- const reply=document.querySelector('#plan-reply');
- if(!scheduleText){reply.textContent='写一句日程，或上传课表。';return;}
- reply.textContent='正在核对时段…';
- try {
-  const interpreted=await api('/plan/interpret',{schedule:scheduleText});
-  if(interpreted.status==='clarify'){reply.textContent=interpreted.message;return;}
-  const input=interpreted.status==='adjustment'
-   ? {adjustment:true,schedule:interpreted.schedule,blocked:interpreted.blocked}
-   : {schedule:interpreted.schedule||scheduleText};
-  draft=await api('/plan/draft',input);
-  if(interpreted.status==='fallback'&&draft.status==='draft'){
-   draft.note='模型暂不可用，已用本地规则处理。 '+(draft.note||'');
-  }
- }
- catch(error){
-  reply.textContent=error.message;
-  document.querySelector('#manual-plan').open=true;
-  return;
- }
- showPlanDraft(reply);
 }
 async function manualAdjustment(e){
  e.preventDefault();
@@ -480,26 +656,46 @@ async function manualAdjustment(e){
  }
  if(!blocked&&!day){reply.textContent='请填写不能跑的日期或有空的时间。';return;}
  try {
-  draft=await api('/plan/draft',{adjustment:true,blocked:blocked?[blocked]:[],schedule:day?day+' '+from+'–'+to+' 有空':''});
-  showPlanDraft(reply);
+  const result=await api('/plan/draft',{adjustment:true,blocked:blocked?[blocked]:[],schedule:day?day+' '+from+'–'+to+' 有空':''});
+  if(result.status==='unreachable'){reply.textContent=result.reason;return;}
+  draft=result;
+  showPlanDraft();
  }catch(error){reply.textContent=error.message;}
 }
-function showPlanDraft(reply){
- if(draft.status==='unreachable'){
-  reply.textContent=draft.reason;return;
- }
+function showPlanDraft(){
+ const preview=document.querySelector('#plan-preview');
+ if(!preview)return;
+ if(!draft){preview.replaceChildren();return;}
  const removed=draft.previous.filter(v=>!draft.items.includes(v));
  const added=draft.items.filter(v=>!draft.previous.includes(v));
- set(renderHeader('计划预览','确认后生效',false)+`<section class="warm"><h2>拟安排 ${draft.items.length} 次</h2><p>${esc(draft.note||"安排在可用日，每天最多 1 次。")}</p></section>
- ${removed.length?'<section><h2>移除</h2>'+showSlots(removed)+'</section>':''}
- ${draft.adjustment?'<section><h2>调整明细</h2>'+ (added.length?'<h3>新增时间</h3>'+showSlots(added):'<p>没有新增时间。</p>')+'</section>':''}
- <section><h2>跑步安排</h2>${showSlots(draft.items,draft.reasons||{})}<small>南湖校区小时预报 · Open-Meteo</small></section>
- <section><h2>跑前准备</h2><ul class="run-prep"><li>先快走几分钟热身，跑完放慢脚步再停。</li><li>跑前喝几口水，跑后按口渴程度补水。</li><li>刚吃完正餐先缓一缓。空腹又觉得饿，可以少量吃点容易消化的食物。</li></ul></section>
- <div class="stack"><button class="primary" onclick="act(savePlan)">确认保存</button><button onclick="act(cancelPlan)">取消</button></div>`);
+ preview.innerHTML=`<section class="warm plan-draft"><h2>计划预览</h2>
+ <p>拟安排 ${draft.items.length} 次 · 确认后生效</p>${draft.note?`<p class="muted">${esc(draft.note)}</p>`:''}
+ ${draft.adjustment?`<h3>调整明细</h3>${removed.length?'<p>移除 '+removed.map(dateTime).map(esc).join('、')+'</p>':''}
+ ${added.length?'<p>新增 '+added.map(dateTime).map(esc).join('、')+'</p>':''}`:''}
+ ${showSlots(draft.items,draft.reasons||{})}
+ <div class="row"><button class="primary" onclick="act(savePlan)">确认保存</button><button onclick="act(cancelPlan)">取消</button></div></section>`;
  void hydrateRunWeather();
 }
-async function savePlan(){await api('/plan/confirm',{id:draft.id});draft=null;notify('计划已保存');await render('plan')}
-async function cancelPlan(){await api('/plan/cancel',{id:draft.id});draft=null;await render('plan')}
+async function finishPlan(action){
+ const form=document.querySelector('.schedule-composer form');
+ if(!draft||!form||form.dataset.busy)return;
+ form.dataset.busy='true';
+ const controls=[...form.elements,...document.querySelectorAll('#plan-preview button,#plan-choices button')];
+ controls.forEach(control=>control.disabled=true);
+ try {
+  await api('/plan/'+action,{id:draft.id});
+  if(!form.isConnected)return;
+  resetPlanConversation();
+  if(action==='confirm')notify('计划已保存');
+  showPlanDraft();
+  await render('plan');
+ }finally{
+  delete form.dataset.busy;
+  controls.forEach(control=>control.disabled=false);
+ }
+}
+function savePlan(){return finishPlan('confirm')}
+function cancelPlan(){return finishPlan('cancel')}
 let adminFilter={}, adminPage=1;
 function searchAdmin(e){e.preventDefault();adminFilter=Object.fromEntries(new FormData(e.target));adminPage=1;go('admin');}
 async function admin(){
@@ -531,7 +727,39 @@ async function review(e){
 }
 async function audits(){const list=await api('/admin/audit');document.querySelector('#audit').innerHTML=list.map(r=>'<li>'+esc(r.actor)+' · '+esc(r.action)+' · '+dateTime(r.created)+'<pre>'+esc(r.detail)+'</pre></li>').join('')||'<li>暂无操作</li>'}
 let browserWatch;
+function nativeCapture(){return typeof window.CampusAndroid?.startCapture==='function'}
+function nativeCaptureState(item){return window.CampusAndroid.captureState(me.id,item.payload.id)}
+function syncNativeCapture(redraw=true,stopping=false){
+ if(!me||!run?.gps||run.complete||!nativeCapture())return;
+ const previousIndex=run.index, previousInterrupted=run.captureInterrupted, previousGpsOff=run.gpsOff;
+ const previousConnected=run.captureConnected;
+ if(!run.restUntil){
+  const previous=run.sim.at(-1);
+  const after=previous?Date.parse(previous[2]):0;
+  const samples=JSON.parse(window.CampusAndroid.captureSamples(me.id,run.payload.id,after));
+  for(const [millis,lat,lon,steps,accuracy] of samples){
+   acceptRunFix(Number(lat),Number(lon),new Date(millis).toISOString(),steps,Number(accuracy),true);
+  }
+ }
+ if(!stopping){
+  const state=nativeCaptureState(run);
+  run.gpsOff=state==='gps-off';
+  if(state==='running'||run.gpsOff)run.captureConnected=true;
+  if(run.index<1000&&(state==='error'||state==='stopped'&&run.captureConnected))run.captureInterrupted=true;
+ }
+ if(run.index!==previousIndex||previousInterrupted!==run.captureInterrupted||
+    previousGpsOff!==run.gpsOff||previousConnected!==run.captureConnected){
+  saveRun(run);
+  if(redraw)drawRun();
+  if(run.index===1000&&previousIndex<1000)notify('已达到记录的 1000 点上限，请结束并保存。');
+ }
+}
+window.campusCaptureChanged=()=>act(()=>syncNativeCapture());
 function startPosition() {
+ if(!locationQueryTimer&&run?.gps&&nativeCapture()){
+  window.CampusAndroid.startCapture(me.id,run.payload.id);
+  return;
+ }
  if(window.CampusAndroid){window.CampusAndroid.startRun();return;}
  if(browserWatch!==undefined)return;
  if(!window.isSecureContext||!navigator.geolocation){
@@ -589,7 +817,7 @@ function locateOnce() {
 let preparingGps=false;
 async function beginGps(){
  if(preparingGps||!locationAvailable())return;
- if(localStorage.getItem(cacheKey()))throw new Error('请先处理已有记录');
+ if(runSnapshot(me.id)!==null)throw new Error('请先处理已有记录');
  finishLocationQuery('正在分配本次点位…');
  preparingGps=true;
  try {
@@ -605,26 +833,33 @@ window.campusGpsPoint=(lat,lon,time,steps,accuracy)=>{
   finishLocationQuery(`纬度 ${lat.toFixed(6)}，经度 ${lon.toFixed(6)}${Number.isFinite(accuracy)?`，定位精度约 ${Math.round(accuracy)} 米`:''}。${accuracy>RUN_MAX_GPS_ERROR?" 当前位置可供查看，精度暂不足以记录跑步。":""}`);
   return;
  }
- if(!run?.gps||run.complete||run.restUntil||run.index>=1000)return;
+ if(!acceptRunFix(lat,lon,time,steps,accuracy,false))return;
+ saveRun(run);drawRun();
+ if(run.index===1000){stopPosition();notify('已达到记录的 1000 点上限，请结束并保存。')}
+};
+function acceptRunFix(lat,lon,time,steps,accuracy,replayed){
+ if(!run?.gps||run.complete||run.restUntil||run.index>=1000)return false;
  if(run.index&&Date.parse(time)<=Date.parse(run.sim.at(-1)[2]))return;
- if(Math.abs(Date.now()-Date.parse(time))>15000)return;
+ if(!replayed&&Math.abs(Date.now()-Date.parse(time))>15000)return false;
+ const gap=run.index&&Date.parse(time)-Date.parse(run.sim.at(-1)[2])>30000&&!run.breakOnNext;
  run.gpsFilter??={};
- const point=filterRunFix(run.gpsFilter,lat,lon,time,accuracy,run.breakOnNext);
+ const point=filterRunFix(run.gpsFilter,lat,lon,time,accuracy,run.breakOnNext||gap);
  if(!point){
   const status=document.querySelector('#run-checks');
   if(status)status.textContent=Number.isFinite(accuracy)?`当前位置误差约 ${Math.round(accuracy)} 米，超过 25 米，暂不累计距离。`:'尚未获得 GPS 精度，暂不累计距离。';
-  return;
+  return false;
  }
- if(!run.activeSince)run.activeSince=Date.now();
+ if(gap)run.locationGap=true;
+ if(!run.activeSince)run.activeSince=Date.parse(time);
  if(run.breakOnNext){(run.breaks??=[]).push(run.index);run.breakOnNext=false;}
- run.sim.push(point);run.index=run.sim.length;run.steps=steps;saveRun(run);drawRun();
- if(run.index===1000){stopPosition();notify('已达到记录的 1000 点上限，请结束并保存。')}
-};
+ run.sim.push(point);run.index=run.sim.length;run.steps=steps;
+ return true;
+}
 window.campusGpsError=message=>{
  stopPosition();
  if(locationQueryTimer){finishLocationQuery(message);if(message.includes('超时'))void describeLocationTimeout();return;}
  notify(message);
- if(run?.gps){if(run.index===0)localStorage.removeItem(cacheKey());run=null;go('home');}
+ if(run?.gps){if(run.index===0)removeRunSnapshot(me.id,runSnapshot(me.id));run=null;go('home');}
 };
 window.addEventListener('beforeunload',event=>{
  if(run?.gps&&!run.complete&&run.index>0){event.preventDefault();event.returnValue='';}

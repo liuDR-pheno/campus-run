@@ -42,7 +42,7 @@ class CampusAcceptance(unittest.TestCase):
         cls.process.terminate()
         cls.process.wait(timeout=5)
     @classmethod
-    def call(cls,path,data=None,token=None,expected=200):
+    def call(cls,path,data=None,token=None,expected=200,timing_names=()):
         headers={"Content-Type":"application/json"}
         if token:
             headers["Authorization"]="Bearer "+token
@@ -50,13 +50,77 @@ class CampusAcceptance(unittest.TestCase):
         try:
             with urlopen(req,timeout=5) as r:
                 status,body=r.status,r.read()
+                timing=r.headers.get("Server-Timing","")
         except HTTPError as e:
             status,body=e.code,e.read()
+            timing=e.headers.get("Server-Timing","")
         if status!=expected:
             raise AssertionError(f"{path}: {status} != {expected}: {body!r}")
+        for name in timing_names:
+            if f"{name};dur=" not in timing:
+                raise AssertionError(f"{path}: missing Server-Timing metric {name}: {timing!r}")
         return json.loads(body) if path else body
     def login(self,user,secret="RunDemo2026"):
         return self.call("/login",{"id":user,"password":secret})["token"]
+
+    def wait_for_record(self, token, record_id, status, reason=None):
+        deadline=time.monotonic()+5
+        while True:
+            record=self.call("/records/"+record_id,token=token)
+            if record["status"]==status and (reason is None or reason in record["reason"]):
+                return record
+            if time.monotonic()>=deadline:
+                self.fail(f"Record {record_id} did not reach {status}: {record['reason']}")
+            time.sleep(.05)
+    def test_conversational_plan(self):
+        account={"id":"00999998","name":"智能计划测试","grade":"2024","sex":"male",
+                 "password":"PlanTestAccount2026"}
+        session=self.call("/register",account)["token"]
+        course=self.call("/me",token=session)["availableCourse"]
+        self.call("/bind",{"course":course},session)
+
+        def send(message, **context):
+            return self.call("/plan/assistant",{"message":message,**context},session)
+
+        original=send("周三下午2-4有课，周五晚上有空，这周想跑两次")
+        self.assertEqual(original["status"],"draft")
+        self.assertEqual(len(original["items"]),2)
+        friday=next(slot for slot in original["items"] if slot.startswith("2026-09-25"))
+        self.assertGreaterEqual(friday[11:16],"18:00")
+        revised=send("周五不行，换周六",draft=original["id"])
+        self.assertEqual(revised["status"],"draft")
+        self.assertEqual(len(revised["items"]),2)
+        self.assertNotIn(friday,revised["items"])
+        self.assertTrue(set(original["items"])-{friday}<=set(revised["items"]))
+        self.assertTrue(any(slot.startswith("2026-09-26") for slot in revised["items"]))
+
+        follow_up=send("再换到周日",draft=revised["id"])
+        self.assertEqual(follow_up["status"],"clarify")
+        self.assertIn("2026-09-26",follow_up["options"])
+        final=send("再换到周日",draft=revised["id"],source="周六")
+        self.assertEqual(final["status"],"draft")
+        self.assertEqual(len(final["items"]),2)
+        self.assertTrue(any(slot.startswith("2026-09-27") for slot in final["items"]))
+        self.assertEqual(self.call("/plan",token=session)["version"],0)
+        self.assertEqual(self.call("/plan/confirm",{"id":final["id"]},session)["items"],final["items"])
+
+    def test_student_registration(self):
+        account={"id":"00999999","name":"联调学生","grade":"2024","sex":"male",
+                 "password":"StudentRegistration2026"}
+        self.call("/register",dict(account,id="admin"),expected=400)
+        registered=self.call("/register",dict(account,role="admin"))
+        self.assertEqual(registered["role"],"student")
+        token=registered["token"]
+        profile=self.call("/me",token=token)
+        self.assertEqual(profile["id"],account["id"])
+        self.assertIsNone(profile["course"])
+        self.call("/admin/rules",token=token,expected=403)
+        self.call("/register",dict(account,password="OtherPassword2026"),expected=409)
+        self.call("/logout",{},token)
+        token=self.login(account["id"],account["password"])
+        self.call("/bind",{"course":profile["availableCourse"]},token)
+        self.assertEqual(self.call("/records",token=token),[])
+
     def test_joint_workflow(self):
         student=self.login("student")
         other=self.login("student2")
@@ -73,8 +137,8 @@ class CampusAcceptance(unittest.TestCase):
             return {"id":key,"version":cfg["version"],"zone":"a","mode":"score","paused":False,
                     "completed":True,"cadence":cadence,"points":[[*p,(dt+timedelta(minutes=5*i)).isoformat()] for i,p in enumerate(vertices)]}
         one=record("run-1",start)
-        saved=self.call("/records",one,student)
-        self.assertEqual(saved["status"],"counted")
+        saved=self.call("/records",one,student,timing_names=("app","body","prepare","db_wait","persist"))
+        self.assertEqual((saved["status"],saved["reason"]),("pending","已接收，待认定"))
         with ThreadPoolExecutor(max_workers=10) as pool:
             results=list(pool.map(lambda _:self.call("/records",one,student),range(20)))
         self.assertTrue(all(r["id"]=="run-1" for r in results))
@@ -86,7 +150,11 @@ class CampusAcceptance(unittest.TestCase):
         short["completed"]=False
         self.call("/records",short,student)
         self.call("/records",record("missing-cadence",start+timedelta(days=1),None),student)
-        rows={r["id"]:r for r in self.call("/records",token=student)}
+        self.wait_for_record(student,"run-1","counted")
+        self.wait_for_record(student,"run-2","rejected","仅认定当日首次完成")
+        self.wait_for_record(student,"early-end","rejected","距离不足")
+        self.wait_for_record(student,"missing-cadence","pending","缺少步频")
+        rows={r["id"]:r for r in self.call("/records",token=student,timing_names=("app","read"))}
         self.assertEqual(len(rows),4)
         self.assertEqual(rows["early-end"]["status"],"rejected")
         self.assertIn("距离不足",rows["early-end"]["reason"])
@@ -94,7 +162,8 @@ class CampusAcceptance(unittest.TestCase):
         self.assertIn("缺少步频",rows["missing-cadence"]["reason"])
         self.assertEqual(self.call("/progress",token=student)["total"],1)
         supplemented=record("missing-cadence",start+timedelta(days=1))
-        self.assertEqual(self.call("/records",supplemented,student)["status"],"counted")
+        self.assertEqual(self.call("/records",supplemented,student)["status"],"pending")
+        self.wait_for_record(student,"missing-cadence","counted")
         self.assertEqual(self.call("/records",supplemented,student)["status"],"counted")
         self.assertEqual(self.call("/progress",token=student)["total"],2)
         slots=[(start+timedelta(days=i,hours=1)).isoformat() for i in range(1,101)]
